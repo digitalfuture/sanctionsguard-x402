@@ -1,5 +1,7 @@
 # SanctionsGuard — OFAC, UN, EU & UK Sanctions & Crypto AML (`x402 v2` + Remote MCP)
 
+[![Glama MCP Connector](https://glama.ai/mcp/connectors/io.github.digitalfuture/sanctionsguard-x402/badges/score.svg)](https://glama.ai/mcp/connectors/io.github.digitalfuture/sanctionsguard-x402)
+
 Zero-dependency Node.js real-time sanctions and crypto-wallet AML screener engineered for **Google Cloud Run Starter Tier** (`--no-build`), DeFi agents, compliance workflows, and Remote MCP clients. Follows the **DigitalFuture TDQS 4.5+ standard** (`7/7` `verb_noun` annotated MCP tools).
 
 ## Official Public-Domain Data Sources (Auto-Refreshed Every 6 Hours)
