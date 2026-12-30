@@ -1,0 +1,42 @@
+# SanctionsGuard — OFAC, UN, EU & UK Sanctions & Crypto AML (`x402 v2` + Remote MCP)
+
+Zero-dependency Node.js real-time sanctions and crypto-wallet AML screener engineered for **Google Cloud Run Starter Tier** (`--no-build`), DeFi agents, compliance workflows, and Remote MCP clients. Follows the **DigitalFuture TDQS 4.5+ standard** (`7/7` `verb_noun` annotated MCP tools).
+
+## Official Public-Domain Data Sources (Auto-Refreshed Every 6 Hours)
+- **US Treasury OFAC SDN + ALT CSV** (`sdn.csv` & `alt.csv` — includes extracted `Digital Currency Address` crypto wallets)
+- **UN Security Council Consolidated XML** (`consolidated.xml`)
+- **EU Financial Sanctions CSV** (`FSF`)
+- **UK FCDO Sanctions List CSV** (`UK-Sanctions-List.csv`)
+
+Every screening response includes a deterministic SHA-256 `datasetDigest`, `receiptId`, timestamp, and `listsChecked` audit receipt.
+
+## Payment Options
+- **Card / Apple Pay (`$5 / $10 / $20`, shared across all 11 DigitalFuture APIs):** [Polar.sh Checkout](https://buy.polar.sh/polar_cl_FJa66QZyMpP1QpVxGxYcrYiz4Qd4GBmGywNSV1uySi6) → `X-API-Key: DF_LIVE_-...`
+- **Dual-Rail `x402 v2` USDC (Pay-Per-Call, Zero API Key):**
+  - Base Mainnet (`eip155:8453`): `0x09E9519dC2b8492E5A272945e15d70199B8aF6B4`
+  - Solana Mainnet (`solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp`): `5Krb4iAfhSUapx3Bq6P21WDRLGgCkpGPfHMexaM1kqKy`
+- **All 7 Pro Offline Agent Skills (`$24`, save 44%):** [Agensi.io Suite](https://www.agensi.io/bundles/complete-digitalfuture-ai-agent-suite-7-pro-skills)
+- **30-Second Quickstart (Claude Code, Cursor, LangGraph, OpenAI Agents):** https://github.com/digitalfuture/mcp-x402-quickstart
+
+## Endpoints & MCP Tools
+| Endpoint | MCP Tool (`verb_noun`) | Price (USDC) | Description |
+| :--- | :--- | :---: | :--- |
+| `POST /demo/screen` | — | **Free** | Preview single entity or wallet screening |
+| `GET /v1/sources/status` | `get_sanctions_sources` | **Free** | Per-list entity/wallet counts, digest & refresh status |
+| `POST /v1/screen/entity` | `screen_sanctions_entity` | **$0.01** | Fuzzy Jaro-Winkler + Jaccard match across OFAC, UN, EU & UK |
+| `POST /v1/screen/wallet` | `screen_crypto_wallet` | **$0.01** | Exact O(1) lookup of EVM/BTC/TRX/SOL wallet addresses |
+| `POST /v1/screen/batch` | `screen_sanctions_batch` | **$0.05** | Batch screen up to 50 mixed entities & wallets |
+| `POST /v1/keys/claim` | `claim_usdc_api_key` | **Free** | Claim prepaid `sg_live_...` key from Base USDC transfer |
+| `GET /v1/keys/balance` | `get_api_key_balance` | **Free** | Check remaining balance (`sg_live_` or `DF_LIVE_`) |
+
+## Run Locally / Deploy to Cloud Run
+```bash
+npm start   # runs node dist/server.mjs on $PORT (default 8080)
+npm test    # runs unit & HTTP integration tests
+```
+
+## Disclaimer
+Informational screening tool using public government sanctions lists. Always verify final compliance determinations against official government notices.
+
+## License
+MIT
