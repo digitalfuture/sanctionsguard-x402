@@ -367,14 +367,17 @@ const isMain = /(?:^|[\\/])server\.(?:mjs|js|ts)$/.test(argv1);
 if (isMain) {
   const port = Number(process.env.PORT || 8080);
   const env = process.env as unknown as Env;
-  const index = new SanctionsIndex();
+  const index = new SanctionsIndex({ loadBundledSnapshot: true });
+  const initSt = index.getSourcesStatus();
   const server = createSanctionsGuardServer({ index, env });
   server.listen(port, "0.0.0.0", () => {
-    console.log(`SanctionsGuard listening on http://0.0.0.0:${port}`);
+    console.log(
+      `SanctionsGuard listening on http://0.0.0.0:${port} (entities=${initSt.totalEntities}, wallets=${initSt.totalWallets})`
+    );
   });
 
-  if (env.DISABLE_LIVE_REFRESH !== "true") {
-    // Non-blocking background sync of all 4 official government lists
+  // Only run background HTTP refreshes when explicitly opted in (Cloud Run throttles idle CPU)
+  if ((process.env.ENABLE_BACKGROUND_REFRESH || "") === "true" && env.DISABLE_LIVE_REFRESH !== "true") {
     void index.refreshLiveSources(fetch).then(() => {
       const st = index.getSourcesStatus();
       console.log(`Initial sanctions refresh complete: entities=${st.totalEntities} wallets=${st.totalWallets}`);

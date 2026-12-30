@@ -318,6 +318,10 @@ function parseUkCsv(csvText, maxEntities = MAX_UK_ENTITIES) {
 
 // sanctionsguard/src/engine/matcher.ts
 import { createHash, randomBytes } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
 
 // sanctionsguard/src/engine/seed.ts
 var SEED_ENTITIES = [
@@ -534,8 +538,57 @@ var SanctionsIndex = class {
   datasetDigest = "";
   statuses = /* @__PURE__ */ new Map();
   refreshPromise = null;
-  constructor() {
+  constructor(opts = {}) {
+    if (opts.loadBundledSnapshot && this.tryLoadSnapshot()) {
+      return;
+    }
     this.loadSeed();
+  }
+  tryLoadSnapshot() {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      path.join(dir, "..", "data", "snapshot.json.gz"),
+      path.join(dir, "..", "..", "data", "snapshot.json.gz"),
+      path.join(process.cwd(), "data", "snapshot.json.gz")
+    ];
+    const snapPath = candidates.find((p) => fs.existsSync(p));
+    if (!snapPath) return false;
+    try {
+      const parsed = JSON.parse(zlib.gunzipSync(fs.readFileSync(snapPath)).toString("utf8"));
+      if (!Array.isArray(parsed.entities) || parsed.entities.length < 100) return false;
+      this.byList.clear();
+      for (const l of ALL_LISTS) this.byList.set(l, []);
+      for (const row of parsed.entities) {
+        const [id, list, referenceId, primaryName, aliases, entityType, programs, wallets] = row;
+        if (!ALL_LISTS.includes(list)) continue;
+        this.byList.get(list).push({
+          id,
+          list,
+          referenceId,
+          primaryName,
+          aliases: aliases || [],
+          entityType: entityType || "unknown",
+          programs: programs || [],
+          wallets: (wallets || []).map(([chain, address, normalized]) => ({ chain, address, normalized }))
+        });
+      }
+      const ts = parsed.generatedAt || (/* @__PURE__ */ new Date()).toISOString();
+      for (const l of ALL_LISTS) {
+        const ents = this.byList.get(l) || [];
+        this.statuses.set(l, {
+          list: l,
+          sourceUrl: l === "OFAC" ? OFFICIAL_FEED_URLS.OFAC_SDN : l === "UN" ? OFFICIAL_FEED_URLS.UN_CONSOLIDATED : l === "EU" ? OFFICIAL_FEED_URLS.EU_FSF_CSV : OFFICIAL_FEED_URLS.UK_FCDO_CSV,
+          entityCount: ents.length,
+          walletCount: ents.reduce((acc, e) => acc + e.wallets.length, 0),
+          lastUpdatedAt: ents.length > 0 ? ts : null,
+          lastStatus: ents.length > 0 ? "ok" : "seed"
+        });
+      }
+      this.rebuildIndexes();
+      return true;
+    } catch {
+      return false;
+    }
   }
   loadSeed(seed = SEED_ENTITIES) {
     this.byList.clear();
@@ -849,9 +902,9 @@ var SanctionsIndex = class {
 
 // sanctionsguard/src/server.ts
 import http from "node:http";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import fs2 from "node:fs";
+import path2 from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // sanctionsguard/src/storage/memory.ts
 var MemorySanctionsStore = class {
@@ -1944,40 +1997,13 @@ function buildX402DiscoveryJson(origin, specs, env) {
   };
 }
 function buildOpenApiJson(origin, specs, env) {
-  const payTo = env.PAY_TO_ADDRESS || DEFAULT_PAY_TO_BASE;
-  const network = env.X402_NETWORK || DEFAULT_NETWORK_BASE;
-  const paths = {
-    "/health": {
-      get: {
-        summary: "Service health, index counts & daily metrics",
-        responses: { "200": { description: "OK" } }
-      }
-    },
-    "/v1/sources/status": {
-      get: {
-        summary: "Live feed refresh status & SHA-256 dataset digest for OFAC, UN, EU & UK",
-        responses: { "200": { description: "OK" } }
-      }
-    },
-    "/demo/screen": {
-      post: {
-        summary: "Free demo entity or crypto wallet screening (single query)",
-        responses: { "200": { description: "Screening result JSON" } }
-      }
-    }
-  };
+  const paths = {};
   for (const s of specs) {
     paths[s.path] = {
       [s.method.toLowerCase()]: {
-        summary: s.description,
-        "x-payment-info": {
-          pricingMode: "fixed",
-          price: String(s.priceMicroUsdc),
-          protocols: ["x402"],
-          network,
-          payTo,
-          description: s.description
-        },
+        operationId: s.path.replace(/^\/+|\/+$/g, "").replace(/[^a-zA-Z0-9]+/g, "_"),
+        summary: s.description.slice(0, 100),
+        description: s.description,
         requestBody: {
           required: true,
           content: {
@@ -1985,8 +2011,15 @@ function buildOpenApiJson(origin, specs, env) {
           }
         },
         responses: {
-          "200": { description: "Compliance screening result JSON with receipt" },
+          "200": {
+            description: "Compliance screening result JSON with SHA-256 receipt",
+            content: { "application/json": { schema: { type: "object" }, example: s.outputExample } }
+          },
           "402": { description: "Payment Required (x402 v2 dual-rail Base + Solana USDC or X-API-Key)" }
+        },
+        "x-payment-info": {
+          protocols: [{ x402: {} }],
+          price: { mode: "fixed", currency: "USD", amount: (s.priceMicroUsdc / 1e6).toFixed(3) }
         }
       }
     };
@@ -2094,7 +2127,7 @@ function renderLandingHtml(origin, env, stats) {
           <option value="entity">Entity / Person Name</option>
           <option value="wallet">Crypto Wallet Address</option>
         </select>
-        <input id="query" type="text" value="Tornado Cash" placeholder="Name or 0x... / BTC / TRX / SOL address" />
+        <input id="query" type="text" value="Lazarus Group" placeholder="Name or 0x... / BTC / TRX / SOL address" />
         <button class="btn" id="runBtn">Screen Now</button>
       </div>
       <pre id="out">Click "Screen Now" to test live fuzzy entity matching or exact O(1) wallet screening.</pre>
@@ -2155,8 +2188,8 @@ function renderLandingHtml(origin, env, stats) {
     });
     document.getElementById('mode').addEventListener('change', (e) => {
       document.getElementById('query').value = e.target.value === 'wallet'
-        ? '0x8589427373D6D84E98730D7795D8f6f8731FDA16'
-        : 'Tornado Cash';
+        ? '0x098B716B8Aaf21512996dC57EB0615e2383E2f96'
+        : 'Lazarus Group';
     });
   </script>
 </body>
@@ -2164,7 +2197,7 @@ function renderLandingHtml(origin, env, stats) {
 }
 
 // sanctionsguard/src/server.ts
-var __dirname = path.dirname(fileURLToPath(import.meta.url));
+var __dirname = path2.dirname(fileURLToPath2(import.meta.url));
 var MAX_BODY_BYTES = 2 * 1024 * 1024;
 var REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1e3;
 var ROUTE_SPECS = {
@@ -2276,9 +2309,9 @@ function createSanctionsGuardServer(deps = {}) {
   const fetchFn = deps.fetchFn ?? fetch;
   const env = deps.env ?? process.env;
   let faviconBuf = null;
-  for (const cand of [path.join(__dirname, "favicon.ico"), path.join(__dirname, "..", "favicon.ico")]) {
-    if (fs.existsSync(cand)) {
-      faviconBuf = fs.readFileSync(cand);
+  for (const cand of [path2.join(__dirname, "favicon.ico"), path2.join(__dirname, "..", "favicon.ico")]) {
+    if (fs2.existsSync(cand)) {
+      faviconBuf = fs2.readFileSync(cand);
       break;
     }
   }
@@ -2475,12 +2508,15 @@ var isMain = /(?:^|[\\/])server\.(?:mjs|js|ts)$/.test(argv1);
 if (isMain) {
   const port = Number(process.env.PORT || 8080);
   const env = process.env;
-  const index = new SanctionsIndex();
+  const index = new SanctionsIndex({ loadBundledSnapshot: true });
+  const initSt = index.getSourcesStatus();
   const server = createSanctionsGuardServer({ index, env });
   server.listen(port, "0.0.0.0", () => {
-    console.log(`SanctionsGuard listening on http://0.0.0.0:${port}`);
+    console.log(
+      `SanctionsGuard listening on http://0.0.0.0:${port} (entities=${initSt.totalEntities}, wallets=${initSt.totalWallets})`
+    );
   });
-  if (env.DISABLE_LIVE_REFRESH !== "true") {
+  if ((process.env.ENABLE_BACKGROUND_REFRESH || "") === "true" && env.DISABLE_LIVE_REFRESH !== "true") {
     void index.refreshLiveSources(fetch).then(() => {
       const st = index.getSourcesStatus();
       console.log(`Initial sanctions refresh complete: entities=${st.totalEntities} wallets=${st.totalWallets}`);

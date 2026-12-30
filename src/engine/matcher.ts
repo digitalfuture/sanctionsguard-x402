@@ -1,4 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
 import type {
   ComplianceReceipt,
   EntityMatch,
@@ -120,8 +124,68 @@ export class SanctionsIndex {
   private statuses = new Map<SanctionList, SourceStatus>();
   private refreshPromise: Promise<void> | null = null;
 
-  constructor() {
+  constructor(opts: { loadBundledSnapshot?: boolean } = {}) {
+    if (opts.loadBundledSnapshot && this.tryLoadSnapshot()) {
+      return;
+    }
     this.loadSeed();
+  }
+
+  tryLoadSnapshot(): boolean {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      path.join(dir, "..", "data", "snapshot.json.gz"),
+      path.join(dir, "..", "..", "data", "snapshot.json.gz"),
+      path.join(process.cwd(), "data", "snapshot.json.gz"),
+    ];
+    const snapPath = candidates.find((p) => fs.existsSync(p));
+    if (!snapPath) return false;
+    try {
+      const parsed = JSON.parse(zlib.gunzipSync(fs.readFileSync(snapPath)).toString("utf8")) as {
+        generatedAt?: string;
+        entities?: Array<[string, SanctionList, string, string, string[], SanctionEntity["entityType"], string[], Array<[string, string, string]>]>;
+      };
+      if (!Array.isArray(parsed.entities) || parsed.entities.length < 100) return false;
+      this.byList.clear();
+      for (const l of ALL_LISTS) this.byList.set(l, []);
+      for (const row of parsed.entities) {
+        const [id, list, referenceId, primaryName, aliases, entityType, programs, wallets] = row;
+        if (!ALL_LISTS.includes(list)) continue;
+        this.byList.get(list)!.push({
+          id,
+          list,
+          referenceId,
+          primaryName,
+          aliases: aliases || [],
+          entityType: entityType || "unknown",
+          programs: programs || [],
+          wallets: (wallets || []).map(([chain, address, normalized]) => ({ chain, address, normalized })),
+        });
+      }
+      const ts = parsed.generatedAt || new Date().toISOString();
+      for (const l of ALL_LISTS) {
+        const ents = this.byList.get(l) || [];
+        this.statuses.set(l, {
+          list: l,
+          sourceUrl:
+            l === "OFAC"
+              ? OFFICIAL_FEED_URLS.OFAC_SDN
+              : l === "UN"
+                ? OFFICIAL_FEED_URLS.UN_CONSOLIDATED
+                : l === "EU"
+                  ? OFFICIAL_FEED_URLS.EU_FSF_CSV
+                  : OFFICIAL_FEED_URLS.UK_FCDO_CSV,
+          entityCount: ents.length,
+          walletCount: ents.reduce((acc, e) => acc + e.wallets.length, 0),
+          lastUpdatedAt: ents.length > 0 ? ts : null,
+          lastStatus: ents.length > 0 ? "ok" : "seed",
+        });
+      }
+      this.rebuildIndexes();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   loadSeed(seed: SanctionEntity[] = SEED_ENTITIES): void {

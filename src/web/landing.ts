@@ -62,41 +62,13 @@ export function buildX402DiscoveryJson(origin: string, specs: X402RouteSpec[], e
 }
 
 export function buildOpenApiJson(origin: string, specs: X402RouteSpec[], env: Env) {
-  const payTo = env.PAY_TO_ADDRESS || DEFAULT_PAY_TO_BASE;
-  const network = env.X402_NETWORK || DEFAULT_NETWORK_BASE;
-  const paths: Record<string, unknown> = {
-    "/health": {
-      get: {
-        summary: "Service health, index counts & daily metrics",
-        responses: { "200": { description: "OK" } },
-      },
-    },
-    "/v1/sources/status": {
-      get: {
-        summary: "Live feed refresh status & SHA-256 dataset digest for OFAC, UN, EU & UK",
-        responses: { "200": { description: "OK" } },
-      },
-    },
-    "/demo/screen": {
-      post: {
-        summary: "Free demo entity or crypto wallet screening (single query)",
-        responses: { "200": { description: "Screening result JSON" } },
-      },
-    },
-  };
-
+  const paths: Record<string, unknown> = {};
   for (const s of specs) {
     paths[s.path] = {
       [s.method.toLowerCase()]: {
-        summary: s.description,
-        "x-payment-info": {
-          pricingMode: "fixed",
-          price: String(s.priceMicroUsdc),
-          protocols: ["x402"],
-          network,
-          payTo,
-          description: s.description,
-        },
+        operationId: s.path.replace(/^\/+|\/+$/g, "").replace(/[^a-zA-Z0-9]+/g, "_"),
+        summary: s.description.slice(0, 100),
+        description: s.description,
         requestBody: {
           required: true,
           content: {
@@ -104,8 +76,15 @@ export function buildOpenApiJson(origin: string, specs: X402RouteSpec[], env: En
           },
         },
         responses: {
-          "200": { description: "Compliance screening result JSON with receipt" },
+          "200": {
+            description: "Compliance screening result JSON with SHA-256 receipt",
+            content: { "application/json": { schema: { type: "object" }, example: s.outputExample } },
+          },
           "402": { description: "Payment Required (x402 v2 dual-rail Base + Solana USDC or X-API-Key)" },
+        },
+        "x-payment-info": {
+          protocols: [{ x402: {} }],
+          price: { mode: "fixed", currency: "USD", amount: (s.priceMicroUsdc / 1e6).toFixed(3) },
         },
       },
     };
@@ -217,7 +196,7 @@ export function renderLandingHtml(origin: string, env: Env, stats: { totalEntiti
           <option value="entity">Entity / Person Name</option>
           <option value="wallet">Crypto Wallet Address</option>
         </select>
-        <input id="query" type="text" value="Tornado Cash" placeholder="Name or 0x... / BTC / TRX / SOL address" />
+        <input id="query" type="text" value="Lazarus Group" placeholder="Name or 0x... / BTC / TRX / SOL address" />
         <button class="btn" id="runBtn">Screen Now</button>
       </div>
       <pre id="out">Click "Screen Now" to test live fuzzy entity matching or exact O(1) wallet screening.</pre>
@@ -278,8 +257,8 @@ export function renderLandingHtml(origin: string, env: Env, stats: { totalEntiti
     });
     document.getElementById('mode').addEventListener('change', (e) => {
       document.getElementById('query').value = e.target.value === 'wallet'
-        ? '0x8589427373D6D84E98730D7795D8f6f8731FDA16'
-        : 'Tornado Cash';
+        ? '0x098B716B8Aaf21512996dC57EB0615e2383E2f96'
+        : 'Lazarus Group';
     });
   </script>
 </body>
