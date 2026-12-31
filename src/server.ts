@@ -2,9 +2,11 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Env, ScreenBatchInput, ScreenEntityInput, ScreenWalletInput } from "./types.js";
+import type { Env, ScreenBatchInput, ScreenEntityInput, ScreenWalletInput, WalletRiskInput } from "./types.js";
 import { MemorySanctionsStore, type SanctionsStore } from "./storage/memory.js";
 import { SanctionsIndex } from "./engine/matcher.js";
+import { ThreatIntelIndex } from "./engine/threat-intel.js";
+import { assessWalletRisk } from "./engine/onchain.js";
 import { enforceX402Payment, sanitizeVerifyReason, type X402RouteSpec } from "./x402/middleware.js";
 import { claimUsdcApiKey, extractApiKey, lookupApiKeyBalance } from "./keys/usdc-keys.js";
 import { isPolarApiKey, resolvePolarApiKey } from "./keys/polar-keys.js";
@@ -46,7 +48,7 @@ export const ROUTE_SPECS: Record<string, X402RouteSpec> = {
     method: "POST",
     priceMicroUsdc: 10_000, // $0.01 USDC
     description:
-      "Exact O(1) cryptocurrency wallet screening (EVM/ETH/Base, BTC, TRX, SOL, LTC) against extracted OFAC & UN sanctioned digital currency addresses.",
+      "Exact O(1) cryptocurrency wallet screening (EVM/ETH/Base, BTC, TRX, SOL, LTC) against extracted OFAC & UN sanctioned addresses plus ScamSniffer phishing/drainer threat intel.",
     inputSchema: {
       type: "object",
       required: ["address"],
@@ -61,6 +63,33 @@ export const ROUTE_SPECS: Record<string, X402RouteSpec> = {
       detectedChain: "EVM",
       verdict: "MATCH",
       riskScore: 100,
+    },
+  },
+  "/v1/screen/wallet/risk": {
+    path: "/v1/screen/wallet/risk",
+    method: "POST",
+    priceMicroUsdc: 20_000, // $0.02 USDC
+    description:
+      "Level 1.5 pre-flight crypto wallet AML & risk check combining OFAC/UN/EU/UK sanctions, ScamSniffer phishing/drainer blacklist, live public RPC telemetry (EOA/contract/EIP-7702/nonce/balance), and Solana 1-hop counterparty screening.",
+    inputSchema: {
+      type: "object",
+      required: ["address"],
+      properties: {
+        address: { type: "string" },
+        chain: { type: "string" },
+        chains: { type: "array", items: { type: "string", enum: ["ETH", "BASE", "ARB", "OPT", "POLYGON", "SOL"] } },
+        lists: { type: "array", items: { type: "string", enum: ["OFAC", "UN", "EU", "UK"] } },
+        includeOnchain: { type: "boolean" },
+        checkCounterparties: { type: "boolean" },
+      },
+    },
+    outputExample: {
+      address: "0x09E9519dC2b8492E5A272945e15d70199B8aF6B4",
+      detectedChain: "EVM",
+      verdict: "CAUTION",
+      riskLevel: "medium",
+      riskScore: 25,
+      signals: [],
     },
   },
   "/v1/screen/batch": {
@@ -132,6 +161,7 @@ function getOrigin(req: IncomingMessage, env: Env): string {
 export interface ServerDeps {
   store?: SanctionsStore;
   index?: SanctionsIndex;
+  threatIntel?: ThreatIntelIndex;
   fetchFn?: typeof fetch;
   env?: Env;
 }
@@ -139,6 +169,7 @@ export interface ServerDeps {
 export function createSanctionsGuardServer(deps: ServerDeps = {}) {
   const store = deps.store ?? new MemorySanctionsStore();
   const index = deps.index ?? new SanctionsIndex();
+  const threatIntel = deps.threatIntel ?? new ThreatIntelIndex();
   const fetchFn = deps.fetchFn ?? fetch;
   const env: Env = deps.env ?? (process.env as unknown as Env);
 
@@ -164,8 +195,9 @@ export function createSanctionsGuardServer(deps: ServerDeps = {}) {
 
     if (method === "GET" && pathname === "/") {
       const stats = index.getSourcesStatus();
+      const tiStats = threatIntel.getStatus();
       res.writeHead(200, { ...CORS_HEADERS, "Content-Type": "text/html; charset=utf-8" });
-      res.end(renderLandingHtml(origin, env, stats));
+      res.end(renderLandingHtml(origin, env, { ...stats, threatIntelCount: tiStats.totalAddresses }));
       return;
     }
 
@@ -182,15 +214,18 @@ export function createSanctionsGuardServer(deps: ServerDeps = {}) {
 
     if (method === "GET" && pathname === "/health") {
       const status = index.getSourcesStatus();
+      const ti = threatIntel.getStatus();
       sendJson(res, 200, {
         status: "ok",
         name: env.APP_NAME || "SanctionsGuard",
-        version: env.APP_VERSION || "0.1.0",
+        version: env.APP_VERSION || "0.2.0",
         x402Enabled: env.X402_ENABLED !== "false",
         lists: ["OFAC", "UN", "EU", "UK"],
         totalEntities: status.totalEntities,
         totalWallets: status.totalWallets,
+        threatIntelAddresses: ti.totalAddresses,
         datasetDigest: status.datasetDigest,
+        threatIntelDigest: ti.digest,
         metrics: await store.getMetricsSummary(),
       });
       return;
@@ -198,7 +233,10 @@ export function createSanctionsGuardServer(deps: ServerDeps = {}) {
 
     if (method === "GET" && pathname === "/v1/sources/status") {
       await store.recordMetric("/v1/sources/status", "free");
-      sendJson(res, 200, index.getSourcesStatus());
+      sendJson(res, 200, {
+        ...index.getSourcesStatus(),
+        threatIntel: threatIntel.getStatus(),
+      });
       return;
     }
 
@@ -243,10 +281,27 @@ export function createSanctionsGuardServer(deps: ServerDeps = {}) {
       try {
         const type = String(body.type || "entity").toLowerCase();
         const query = String(body.query ?? body.name ?? body.address ?? "").trim();
-        const result =
-          type === "wallet"
-            ? index.screenWallet({ address: query, chain: typeof body.chain === "string" ? body.chain : undefined })
-            : index.screenEntity({ name: query, limit: 5 });
+        let result: unknown;
+        if (type === "wallet_risk") {
+          result = await assessWalletRisk(
+            {
+              address: query,
+              chain: typeof body.chain === "string" ? body.chain : undefined,
+              includeOnchain: body.includeOnchain !== false,
+              checkCounterparties: body.checkCounterparties !== false,
+            },
+            index,
+            threatIntel,
+            env,
+            fetchFn
+          );
+        } else if (type === "wallet") {
+          const wRes = index.screenWallet({ address: query, chain: typeof body.chain === "string" ? body.chain : undefined });
+          const tiHits = threatIntel.checkAddress(query);
+          result = tiHits.length > 0 ? { ...wRes, threatIntelHits: tiHits } : wRes;
+        } else {
+          result = index.screenEntity({ name: query, limit: 5 });
+        }
         await store.recordMetric("/demo/screen", "free");
         sendJson(res, 200, result);
         return;
@@ -291,7 +346,7 @@ export function createSanctionsGuardServer(deps: ServerDeps = {}) {
         sendJson(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
         return;
       }
-      const resp = await handleMcpJsonRpc(rpcBody, req.headers, origin, env, store, index, ROUTE_SPECS, fetchFn);
+      const resp = await handleMcpJsonRpc(rpcBody, req.headers, origin, env, store, index, threatIntel, ROUTE_SPECS, fetchFn);
       sendJson(res, resp.status, resp.body);
       return;
     }
@@ -326,7 +381,12 @@ export function createSanctionsGuardServer(deps: ServerDeps = {}) {
         if (pathname === "/v1/screen/entity") {
           result = index.screenEntity(body as unknown as ScreenEntityInput);
         } else if (pathname === "/v1/screen/wallet") {
-          result = index.screenWallet(body as unknown as ScreenWalletInput);
+          const wInput = body as unknown as ScreenWalletInput;
+          const wRes = index.screenWallet(wInput);
+          const tiHits = threatIntel.checkAddress(wInput.address);
+          result = tiHits.length > 0 ? { ...wRes, threatIntelHits: tiHits } : wRes;
+        } else if (pathname === "/v1/screen/wallet/risk") {
+          result = await assessWalletRisk(body as unknown as WalletRiskInput, index, threatIntel, env, fetchFn);
         } else {
           result = index.screenBatch(body as unknown as ScreenBatchInput);
         }
@@ -368,22 +428,25 @@ if (isMain) {
   const port = Number(process.env.PORT || 8080);
   const env = process.env as unknown as Env;
   const index = new SanctionsIndex({ loadBundledSnapshot: true });
+  const threatIntel = new ThreatIntelIndex({ loadBundledSnapshot: true });
   const initSt = index.getSourcesStatus();
-  const server = createSanctionsGuardServer({ index, env });
+  const tiSt = threatIntel.getStatus();
+  const server = createSanctionsGuardServer({ index, threatIntel, env });
   server.listen(port, "0.0.0.0", () => {
     console.log(
-      `SanctionsGuard listening on http://0.0.0.0:${port} (entities=${initSt.totalEntities}, wallets=${initSt.totalWallets})`
+      `SanctionsGuard v${env.APP_VERSION || "0.2.0"} listening on http://0.0.0.0:${port} (entities=${initSt.totalEntities}, wallets=${initSt.totalWallets}, threatIntel=${tiSt.totalAddresses})`
     );
   });
 
   // Only run background HTTP refreshes when explicitly opted in (Cloud Run throttles idle CPU)
   if ((process.env.ENABLE_BACKGROUND_REFRESH || "") === "true" && env.DISABLE_LIVE_REFRESH !== "true") {
-    void index.refreshLiveSources(fetch).then(() => {
+    void Promise.all([index.refreshLiveSources(fetch), threatIntel.refreshLive(fetch)]).then(() => {
       const st = index.getSourcesStatus();
-      console.log(`Initial sanctions refresh complete: entities=${st.totalEntities} wallets=${st.totalWallets}`);
+      const ti = threatIntel.getStatus();
+      console.log(`Initial refresh complete: entities=${st.totalEntities} wallets=${st.totalWallets} threatIntel=${ti.totalAddresses}`);
     });
     const timer = setInterval(() => {
-      void index.refreshLiveSources(fetch);
+      void Promise.all([index.refreshLiveSources(fetch), threatIntel.refreshLive(fetch)]);
     }, REFRESH_INTERVAL_MS);
     timer.unref?.();
   }

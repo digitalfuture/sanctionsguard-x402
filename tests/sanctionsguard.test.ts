@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { parseEuCsv, parseOfacCsv, parseUkCsv, parseUnXml } from "../src/engine/parsers.js";
 import { SanctionsIndex } from "../src/engine/matcher.js";
+import { ThreatIntelIndex } from "../src/engine/threat-intel.js";
+import { assessWalletRisk } from "../src/engine/onchain.js";
 import { createSanctionsGuardServer } from "../src/server.js";
 import { MemorySanctionsStore } from "../src/storage/memory.js";
 import { sha256Hex } from "../src/keys/usdc-keys.js";
@@ -194,7 +196,7 @@ test("6. HTTP server serves discovery, glama.json, pure dual-rail x402 v2 402, s
     const paidJson = (await paidRes.json()) as { verdict: string };
     assert.equal(paidJson.verdict, "MATCH");
 
-    // Remote MCP tools/list (7/7 verb_noun + annotations)
+    // Remote MCP tools/list (8/8 verb_noun + annotations)
     const mcpList = (await (
       await fetch(`${base}/mcp`, {
         method: "POST",
@@ -202,9 +204,9 @@ test("6. HTTP server serves discovery, glama.json, pure dual-rail x402 v2 402, s
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
       })
     ).json()) as { result: { tools: Array<{ name: string; title: string; annotations: Record<string, unknown> }> } };
-    assert.equal(mcpList.result.tools.length, 7);
+    assert.equal(mcpList.result.tools.length, 8);
     for (const t of mcpList.result.tools) {
-      assert.match(t.name, /^(get|screen|claim)_/);
+      assert.match(t.name, /^(get|screen|assess|claim)_/);
       assert.ok(t.title);
       assert.equal(typeof t.annotations.readOnlyHint, "boolean");
     }
@@ -233,4 +235,210 @@ test("6. HTTP server serves discovery, glama.json, pure dual-rail x402 v2 402, s
   } finally {
     server.close();
   }
+});
+
+test("7. ScamSniffer threat-intel snapshot loads 2,500+ phishing/drainer addresses and enriches /v1/screen/wallet", async () => {
+  const ti = new ThreatIntelIndex({ loadBundledSnapshot: true });
+  const st = ti.getStatus();
+  assert.ok(st.totalAddresses >= 2500, `Expected >=2500 ScamSniffer addresses, got ${st.totalAddresses}`);
+  assert.equal(st.lastStatus, "ok");
+
+  const hit = ti.checkAddress("0x101CE0CEDD142F199C9EF61739AE59B6611A0FC0");
+  assert.equal(hit.length, 1);
+  assert.equal(hit[0].source, "scamsniffer");
+  assert.equal(hit[0].category, "phishing_drainer");
+
+  const store = new MemorySanctionsStore();
+  const index = new SanctionsIndex();
+  const server = createSanctionsGuardServer({
+    store,
+    index,
+    threatIntel: ti,
+    env: { DISABLE_LIVE_REFRESH: "true", APP_VERSION: "0.2.0", X402_ENABLED: "false" },
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/v1/screen/wallet`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ address: "0x101ce0cedd142f199c9ef61739ae59b6611a0fc0" }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { verdict: string; matches: unknown[]; threatIntelHits?: Array<{ source: string }> };
+    // Official government sanctions list remains separate from community phishing intel
+    assert.equal(body.verdict, "CLEAR");
+    assert.equal(body.matches.length, 0);
+    assert.equal(body.threatIntelHits?.[0]?.source, "scamsniffer");
+  } finally {
+    server.close();
+  }
+});
+
+test("8. Level 1.5 assessWalletRisk handles EIP-7702, burner wallets, ScamSniffer BLOCK, active ALLOW, RPC failure & $0.02 x402", async () => {
+  const index = new SanctionsIndex();
+  const ti = new ThreatIntelIndex(); // seed includes 0x101ce0...
+
+  // 8a. ScamSniffer phishing address => BLOCK (95+)
+  const scam = await assessWalletRisk(
+    { address: "0x101ce0cedd142f199c9ef61739ae59b6611a0fc0", includeOnchain: false },
+    index,
+    ti,
+    { APP_VERSION: "0.2.0" }
+  );
+  assert.equal(scam.verdict, "BLOCK");
+  assert.equal(scam.riskLevel, "critical");
+  assert.ok(scam.riskScore >= 95);
+  assert.equal(scam.threatIntel.flagged, true);
+  assert.equal(scam.onchain.status, "skipped");
+
+  // 8b. Mocked EVM RPC: EIP-7702 delegated active wallet => CAUTION (35)
+  const mockEip7702Fetch: typeof fetch = async (_url, init) => {
+    const req = JSON.parse(String(init?.body || "{}")) as { method: string };
+    if (req.method === "eth_getTransactionCount") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x14" }));
+    if (req.method === "eth_getBalance") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0xde0b6b3a7640000" }));
+    if (req.method === "eth_getCode") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0xef01001111111111111111111111111111111111111111" }));
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x" }));
+  };
+  const delegated = await assessWalletRisk(
+    { address: "0x09E9519dC2b8492E5A272945e15d70199B8aF6B4", chain: "BASE" },
+    index,
+    ti,
+    { APP_VERSION: "0.2.0" },
+    mockEip7702Fetch
+  );
+  assert.equal(delegated.verdict, "CAUTION");
+  assert.equal(delegated.onchain.chainsChecked[0].accountType, "eip7702_delegated");
+  assert.equal(delegated.onchain.chainsChecked[0].txCount, 20);
+  assert.equal(delegated.onchain.chainsChecked[0].nativeBalance, "1");
+  assert.ok(delegated.signals.some((s) => s.code === "EIP7702_DELEGATED_EOA"));
+
+  // 8c. Mocked EVM RPC: healthy active EOA => ALLOW
+  const mockActiveFetch: typeof fetch = async (_url, init) => {
+    const req = JSON.parse(String(init?.body || "{}")) as { method: string };
+    if (req.method === "eth_getTransactionCount") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x64" }));
+    if (req.method === "eth_getBalance") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x2386f26fc10000" }));
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x" }));
+  };
+  const healthy = await assessWalletRisk(
+    { address: "0x09E9519dC2b8492E5A272945e15d70199B8aF6B4", chains: ["ETH", "BASE"] },
+    index,
+    ti,
+    { APP_VERSION: "0.2.0" },
+    mockActiveFetch
+  );
+  assert.equal(healthy.verdict, "ALLOW");
+  assert.equal(healthy.riskScore, 0);
+  assert.equal(healthy.onchain.status, "ok");
+
+  // 8d. RPC outage degrades gracefully without false positive BLOCK
+  const failFetch: typeof fetch = async () => {
+    throw new Error("RPC down");
+  };
+  const degraded = await assessWalletRisk(
+    { address: "0x09E9519dC2b8492E5A272945e15d70199B8aF6B4", chain: "BASE" },
+    index,
+    ti,
+    { APP_VERSION: "0.2.0" },
+    failFetch
+  );
+  assert.equal(degraded.verdict, "ALLOW");
+  assert.equal(degraded.onchain.status, "unavailable");
+
+  // 8e. HTTP /v1/screen/wallet/risk enforces $0.02 (20000 micro-USDC) x402 v2
+  const store = new MemorySanctionsStore();
+  const server = createSanctionsGuardServer({ store, index, threatIntel: ti, fetchFn: mockActiveFetch });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const unpaid = await fetch(`http://127.0.0.1:${port}/v1/screen/wallet/risk`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ address: "0x09E9519dC2b8492E5A272945e15d70199B8aF6B4" }),
+    });
+    assert.equal(unpaid.status, 402);
+    const json = (await unpaid.json()) as { accepts: Array<{ amount: string }> };
+    assert.equal(json.accepts[0].amount, "20000");
+    assert.equal(json.accepts[1].amount, "20000");
+  } finally {
+    server.close();
+  }
+});
+
+test("9. Solana 1-hop counterparty screening detects sanctioned counterparty via RPC", async () => {
+  const sanctionedSol = "SanctionedSo1Wallet1111111111111111111111111";
+  const targetSol = "5Krb4iAfhSUapx3Bq6P21WDRLGgCkpGPfHMexaM1kqKy";
+
+  const index = new SanctionsIndex();
+  index.replaceList(
+    "OFAC",
+    [
+      {
+        id: "OFAC:99999",
+        list: "OFAC",
+        referenceId: "99999",
+        primaryName: "TEST SANCTIONED SOL ACTOR",
+        aliases: [],
+        entityType: "entity",
+        programs: ["CYBER2"],
+        wallets: [{ chain: "SOL", address: sanctionedSol, normalized: sanctionedSol }],
+      },
+    ],
+    "ok"
+  );
+  const ti = new ThreatIntelIndex();
+
+  const mockSolFetch: typeof fetch = async (_url, init) => {
+    const req = JSON.parse(String(init?.body || "{}")) as { method: string };
+    if (req.method === "getAccountInfo") {
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: { lamports: 500_000_000, executable: false } } }));
+    }
+    if (req.method === "getSignaturesForAddress") {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: [
+            { signature: "5".repeat(64), blockTime: 1798700000 },
+            { signature: "4".repeat(64), blockTime: 1798690000 },
+            { signature: "3".repeat(64), blockTime: 1798680000 },
+          ],
+        })
+      );
+    }
+    if (req.method === "getTransaction") {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            transaction: {
+              message: {
+                accountKeys: [
+                  { pubkey: targetSol },
+                  { pubkey: sanctionedSol },
+                  { pubkey: "11111111111111111111111111111111" },
+                ],
+              },
+            },
+          },
+        })
+      );
+    }
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: null }));
+  };
+
+  const res = await assessWalletRisk(
+    { address: targetSol, chain: "SOL" },
+    index,
+    ti,
+    { APP_VERSION: "0.2.0" },
+    mockSolFetch
+  );
+  assert.equal(res.verdict, "BLOCK");
+  assert.equal(res.riskLevel, "critical");
+  assert.ok(res.riskScore >= 85);
+  assert.equal(res.onchain.flaggedCounterparties.length, 1);
+  assert.equal(res.onchain.flaggedCounterparties[0].address, sanctionedSol);
+  assert.ok(res.signals.some((s) => s.code === "DIRECT_1HOP_SANCTIONS_HIT"));
 });

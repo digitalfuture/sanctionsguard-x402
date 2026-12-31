@@ -1,8 +1,8 @@
 // sanctionsguard/src/server.ts
 import http from "node:http";
-import fs2 from "node:fs";
-import path2 from "node:path";
-import { fileURLToPath as fileURLToPath2 } from "node:url";
+import fs3 from "node:fs";
+import path3 from "node:path";
+import { fileURLToPath as fileURLToPath3 } from "node:url";
 
 // sanctionsguard/src/storage/memory.ts
 var MemorySanctionsStore = class {
@@ -983,8 +983,513 @@ var SanctionsIndex = class {
   }
 };
 
+// sanctionsguard/src/engine/threat-intel.ts
+import { createHash as createHash2 } from "node:crypto";
+import fs2 from "node:fs";
+import path2 from "node:path";
+import zlib2 from "node:zlib";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
+var SCAMSNIFFER_ADDRESS_URL = "https://raw.githubusercontent.com/scamsniffer/scam-database/main/blacklist/address.json";
+var SEED_PHISHING_ADDRESSES = [
+  "0x101ce0cedd142f199c9ef61739ae59b6611a0fc0",
+  "0x43412801d29861ecc4c4d86e5becfd16af86a67b",
+  "0x51d07e2899c0ac6058b52c6f8f352f73d3f0e2e9",
+  "0x66efc9f2604dc771d0081111b296a1e98d4f0a57",
+  "0xc3e6157dfe1bfc2bd93cf74cde85b0ca7ba77aa8"
+];
+var ThreatIntelIndex = class {
+  map = /* @__PURE__ */ new Map();
+  digest = "";
+  lastUpdatedAt = null;
+  lastStatus = "seed";
+  sources = [];
+  constructor(opts = {}) {
+    if (opts.loadBundledSnapshot && this.tryLoadSnapshot()) {
+      return;
+    }
+    this.loadSeed();
+  }
+  tryLoadSnapshot() {
+    const dir = path2.dirname(fileURLToPath2(import.meta.url));
+    const candidates = [
+      path2.join(dir, "..", "data", "threat-intel.json.gz"),
+      path2.join(dir, "..", "..", "data", "threat-intel.json.gz"),
+      path2.join(process.cwd(), "data", "threat-intel.json.gz")
+    ];
+    const snapPath = candidates.find((p) => fs2.existsSync(p));
+    if (!snapPath) return false;
+    try {
+      const parsed = JSON.parse(zlib2.gunzipSync(fs2.readFileSync(snapPath)).toString("utf8"));
+      if (!Array.isArray(parsed.addresses) || parsed.addresses.length < 10) return false;
+      this.setAddresses(parsed.addresses, "ok", parsed.generatedAt || (/* @__PURE__ */ new Date()).toISOString(), parsed.digest);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  loadSeed(addresses = SEED_PHISHING_ADDRESSES) {
+    this.setAddresses(addresses, "seed", (/* @__PURE__ */ new Date()).toISOString());
+  }
+  setAddresses(addresses, status, ts, providedDigest) {
+    const next = /* @__PURE__ */ new Map();
+    const cleanSorted = [];
+    for (const raw of addresses) {
+      const addr = String(raw || "").trim();
+      if (!addr) continue;
+      const norm = /^0x[0-9a-fA-F]{40}$/.test(addr) ? addr.toLowerCase() : addr;
+      if (next.has(norm)) continue;
+      next.set(norm, {
+        source: "scamsniffer",
+        category: "phishing_drainer",
+        label: "ScamSniffer Verified Phishing / Wallet Drainer",
+        address: addr
+      });
+      cleanSorted.push(norm);
+    }
+    cleanSorted.sort();
+    this.map = next;
+    this.digest = providedDigest || createHash2("sha256").update(cleanSorted.join("\n")).digest("hex").slice(0, 16);
+    this.lastUpdatedAt = ts;
+    this.lastStatus = status;
+    this.sources = [
+      {
+        id: "scamsniffer",
+        name: "ScamSniffer Phishing & Drainer Blacklist",
+        url: SCAMSNIFFER_ADDRESS_URL,
+        category: "phishing_drainer",
+        count: this.map.size
+      }
+    ];
+  }
+  async refreshLive(fetchFn = fetch, timeoutMs = 2e4) {
+    try {
+      const res = await fetchFn(SCAMSNIFFER_ADDRESS_URL, { signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const raw = await res.json();
+      if (!Array.isArray(raw)) throw new Error("Invalid ScamSniffer JSON");
+      const valid = raw.map((x) => String(x || "").trim().toLowerCase()).filter((x) => /^0x[0-9a-f]{40}$/.test(x));
+      if (valid.length < 500) throw new Error(`Unexpected ScamSniffer count: ${valid.length}`);
+      this.setAddresses(valid, "ok", (/* @__PURE__ */ new Date()).toISOString());
+    } catch {
+      this.lastStatus = "error";
+    }
+  }
+  checkAddress(rawAddress) {
+    const addr = String(rawAddress || "").trim();
+    if (!addr) return [];
+    const norm = /^0x[0-9a-fA-F]{40}$/.test(addr) ? addr.toLowerCase() : addr;
+    const hit = this.map.get(norm);
+    return hit ? [hit] : [];
+  }
+  getStatus() {
+    return {
+      totalAddresses: this.map.size,
+      digest: this.digest,
+      lastUpdatedAt: this.lastUpdatedAt,
+      lastStatus: this.lastStatus,
+      sources: this.sources
+    };
+  }
+};
+
+// sanctionsguard/src/engine/onchain.ts
+var DEFAULT_EVM_RPCS = {
+  ETH: { urls: ["https://eth.drpc.org", "https://ethereum-rpc.publicnode.com"], symbol: "ETH" },
+  BASE: { urls: ["https://mainnet.base.org", "https://base.drpc.org"], symbol: "ETH" },
+  ARB: { urls: ["https://arb1.arbitrum.io/rpc", "https://arbitrum.drpc.org"], symbol: "ETH" },
+  OPT: { urls: ["https://mainnet.optimism.io", "https://optimism.drpc.org"], symbol: "ETH" },
+  POLYGON: { urls: ["https://polygon-bor-rpc.publicnode.com", "https://polygon.drpc.org"], symbol: "POL" }
+};
+var DEFAULT_SOLANA_RPCS = [
+  "https://api.mainnet-beta.solana.com",
+  "https://solana-rpc.publicnode.com"
+];
+var SOLANA_IGNORED_PROGRAMS = /* @__PURE__ */ new Set([
+  "11111111111111111111111111111111",
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+  "ComputeBudget111111111111111111111111111111",
+  "SysvarRent111111111111111111111111111111111",
+  "SysvarC1ock11111111111111111111111111111111",
+  "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+  "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo",
+  "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+]);
+function formatUnits(rawWei, decimals) {
+  if (rawWei === 0n) return "0";
+  const base = 10n ** BigInt(decimals);
+  const whole = rawWei / base;
+  const frac = (rawWei % base).toString().padStart(decimals, "0").slice(0, 6).replace(/0+$/, "");
+  return frac ? `${whole}.${frac}` : `${whole}`;
+}
+async function jsonRpc(url, method, params, fetchFn, timeoutMs) {
+  const res = await fetchFn(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "User-Agent": "SanctionsGuard/0.2.0"
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  if (!res.ok) throw new Error(`RPC HTTP ${res.status}`);
+  const data = await res.json();
+  if (data.error) {
+    const msg = typeof data.error === "object" && data.error && "message" in data.error ? String(data.error.message) : "RPC error";
+    throw new Error(msg);
+  }
+  return data;
+}
+function resolveEvmChains(detectedChain, input) {
+  const allowed = Object.keys(DEFAULT_EVM_RPCS);
+  if (Array.isArray(input.chains) && input.chains.length > 0) {
+    const filtered = input.chains.map((c) => c.trim().toUpperCase()).map((c) => c === "ETHEREUM" ? "ETH" : c === "ARBITRUM" ? "ARB" : c === "OPTIMISM" ? "OPT" : c === "MATIC" ? "POLYGON" : c).filter((c) => allowed.includes(c));
+    if (filtered.length > 0) return Array.from(new Set(filtered)).slice(0, 4);
+  }
+  const hint = (input.chain || "").trim().toUpperCase();
+  const mappedHint = hint === "ETHEREUM" ? "ETH" : hint === "ARBITRUM" ? "ARB" : hint === "OPTIMISM" ? "OPT" : hint === "MATIC" ? "POLYGON" : hint;
+  if (allowed.includes(mappedHint)) return [mappedHint];
+  if (detectedChain === "EVM") return ["ETH", "BASE"];
+  return allowed.includes(detectedChain) ? [detectedChain] : ["ETH", "BASE"];
+}
+async function inspectEvmChain(address, chain, env, fetchFn, timeoutMs) {
+  const cfg = DEFAULT_EVM_RPCS[chain];
+  if (!cfg) return { chain, status: "unavailable", error: "Unsupported EVM chain" };
+  const rpcUrls = chain === "BASE" && env.BASE_RPC_URL ? [env.BASE_RPC_URL, ...cfg.urls] : chain === "ETH" && env.ETH_RPC_URL ? [env.ETH_RPC_URL, ...cfg.urls] : cfg.urls;
+  let lastErr = "rpc_error";
+  for (const rpcUrl of rpcUrls) {
+    try {
+      const [txRes, balRes, codeRes] = await Promise.all([
+        jsonRpc(rpcUrl, "eth_getTransactionCount", [address, "latest"], fetchFn, timeoutMs),
+        jsonRpc(rpcUrl, "eth_getBalance", [address, "latest"], fetchFn, timeoutMs),
+        jsonRpc(rpcUrl, "eth_getCode", [address, "latest"], fetchFn, timeoutMs)
+      ]);
+      const txCount = typeof txRes.result === "string" ? parseInt(txRes.result, 16) : 0;
+      const balanceWei = typeof balRes.result === "string" && balRes.result.startsWith("0x") ? BigInt(balRes.result) : 0n;
+      const code = typeof codeRes.result === "string" ? codeRes.result.toLowerCase() : "0x";
+      let accountType = "EOA";
+      if (code.startsWith("0xef0100") && code.length > 8) {
+        accountType = "eip7702_delegated";
+      } else if (code !== "0x" && code.length > 2) {
+        accountType = "contract";
+      }
+      return {
+        chain,
+        status: "ok",
+        accountType,
+        txCount: Number.isFinite(txCount) ? txCount : 0,
+        nativeBalance: formatUnits(balanceWei, 18),
+        nativeSymbol: cfg.symbol
+      };
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message.slice(0, 120) : "rpc_error";
+    }
+  }
+  return { chain, status: "unavailable", error: lastErr };
+}
+function extractSolanaAccountKeys(txResult) {
+  if (!txResult || typeof txResult !== "object") return [];
+  const tx = txResult.transaction;
+  const keys = tx?.message?.accountKeys;
+  if (!Array.isArray(keys)) return [];
+  const out = [];
+  for (const k of keys) {
+    if (typeof k === "string") out.push(k);
+    else if (k && typeof k === "object" && "pubkey" in k && typeof k.pubkey === "string") {
+      out.push(k.pubkey);
+    }
+  }
+  return out;
+}
+async function inspectSolanaWallet(address, checkCounterparties, sanctionsIndex, threatIntelIndex, env, fetchFn, timeoutMs) {
+  const endpoints = env.SOLANA_RPC_URL ? [env.SOLANA_RPC_URL, ...DEFAULT_SOLANA_RPCS] : DEFAULT_SOLANA_RPCS;
+  let lastErr = "rpc_error";
+  for (const rpcUrl of endpoints) {
+    try {
+      const [acctRes, sigsRes] = await Promise.all([
+        jsonRpc(rpcUrl, "getAccountInfo", [address, { encoding: "jsonParsed" }], fetchFn, timeoutMs),
+        jsonRpc(rpcUrl, "getSignaturesForAddress", [address, { limit: 10 }], fetchFn, timeoutMs)
+      ]);
+      const val = acctRes.result?.value;
+      const lamports = BigInt(val?.lamports ?? 0);
+      const accountType = val?.executable ? "program" : "EOA";
+      const sigs = Array.isArray(sigsRes.result) ? sigsRes.result : [];
+      const times = sigs.map((s) => typeof s.blockTime === "number" ? s.blockTime : null).filter((t) => t !== null);
+      const latestTxAt = times.length > 0 ? new Date(Math.max(...times) * 1e3).toISOString() : null;
+      const oldestSampledTxAt = times.length > 0 ? new Date(Math.min(...times) * 1e3).toISOString() : null;
+      const flaggedCounterparties = [];
+      const checkedSet = /* @__PURE__ */ new Set();
+      if (checkCounterparties && sigs.length > 0) {
+        const sampleSigs = sigs.map((s) => s.signature).filter((s) => typeof s === "string" && s.length > 20).slice(0, 3);
+        const txResults = await Promise.allSettled(
+          sampleSigs.map(
+            (sig) => jsonRpc(
+              rpcUrl,
+              "getTransaction",
+              [sig, { encoding: "jsonParsed", maxSupportedTransactionVersion: 0 }],
+              fetchFn,
+              timeoutMs
+            )
+          )
+        );
+        const seenFlagged = /* @__PURE__ */ new Set();
+        for (const r of txResults) {
+          if (r.status !== "fulfilled") continue;
+          const keys = extractSolanaAccountKeys(r.value.result);
+          for (const cp of keys) {
+            if (!cp || cp === address || SOLANA_IGNORED_PROGRAMS.has(cp)) continue;
+            checkedSet.add(cp);
+            if (seenFlagged.has(cp)) continue;
+            try {
+              const sRes = sanctionsIndex.screenWallet({ address: cp, chain: "SOL" });
+              if (sRes.verdict === "MATCH" && sRes.matches[0]) {
+                seenFlagged.add(cp);
+                flaggedCounterparties.push({
+                  address: cp,
+                  chain: "SOL",
+                  source: sRes.matches[0].list,
+                  category: "sanctioned_entity",
+                  label: sRes.matches[0].primaryName
+                });
+                continue;
+              }
+            } catch {
+            }
+            const tHits = threatIntelIndex.checkAddress(cp);
+            if (tHits[0]) {
+              seenFlagged.add(cp);
+              flaggedCounterparties.push({
+                address: cp,
+                chain: "SOL",
+                source: tHits[0].source,
+                category: tHits[0].category,
+                label: tHits[0].label
+              });
+            }
+          }
+        }
+      }
+      return {
+        telemetry: {
+          chain: "SOL",
+          status: "ok",
+          accountType,
+          recentSignaturesCount: sigs.length,
+          nativeBalance: formatUnits(lamports, 9),
+          nativeSymbol: "SOL",
+          latestTxAt,
+          oldestSampledTxAt,
+          counterpartiesChecked: checkedSet.size
+        },
+        flaggedCounterparties
+      };
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message.slice(0, 120) : "rpc_error";
+    }
+  }
+  return {
+    telemetry: { chain: "SOL", status: "unavailable", error: lastErr },
+    flaggedCounterparties: []
+  };
+}
+async function assessWalletRisk(input, sanctionsIndex, threatIntelIndex, env, fetchFn = fetch, timeoutMs = 3500) {
+  const sRes = sanctionsIndex.screenWallet({
+    address: input.address,
+    chain: input.chain,
+    lists: input.lists
+  });
+  const threatHits = threatIntelIndex.checkAddress(input.address);
+  const signals = [];
+  if (sRes.verdict === "MATCH") {
+    const primary = sRes.matches[0];
+    signals.push({
+      code: "SANCTIONS_EXACT_MATCH",
+      severity: "critical",
+      weight: 100,
+      description: `Exact match on ${primary.list} sanctions list: ${primary.primaryName} (${primary.referenceId}).`
+    });
+  }
+  if (threatHits.length > 0) {
+    signals.push({
+      code: "PHISHING_DRAINER_HIT",
+      severity: "critical",
+      weight: 95,
+      description: `Address appears in ${threatHits[0].source}: ${threatHits[0].label}.`
+    });
+  }
+  const includeOnchain = input.includeOnchain !== false;
+  const checkCounterparties = input.checkCounterparties !== false;
+  let onchain;
+  if (!includeOnchain) {
+    onchain = {
+      status: "skipped",
+      chainsChecked: [],
+      flaggedCounterparties: [],
+      note: "On-chain RPC telemetry skipped (includeOnchain=false)."
+    };
+  } else if (sRes.detectedChain === "SOL") {
+    const sol = await inspectSolanaWallet(
+      input.address,
+      checkCounterparties,
+      sanctionsIndex,
+      threatIntelIndex,
+      env,
+      fetchFn,
+      timeoutMs
+    );
+    onchain = {
+      status: sol.telemetry.status === "ok" ? "ok" : "unavailable",
+      chainsChecked: [sol.telemetry],
+      flaggedCounterparties: sol.flaggedCounterparties,
+      note: sol.telemetry.status === "ok" ? "Checked Solana RPC account state, recent signatures, and 1-hop counterparties." : "Solana public RPC unavailable; offline sanctions and threat-intel verdicts remain valid."
+    };
+    if (sol.telemetry.status === "ok") {
+      if ((sol.telemetry.recentSignaturesCount ?? 0) === 0 && sol.telemetry.nativeBalance === "0") {
+        signals.push({
+          code: "EMPTY_DORMANT_WALLET",
+          severity: "medium",
+          weight: 30,
+          chain: "SOL",
+          description: "Zero balance and zero observed transaction history on Solana."
+        });
+      } else if ((sol.telemetry.recentSignaturesCount ?? 0) <= 2) {
+        signals.push({
+          code: "LOW_HISTORY_WALLET",
+          severity: "low",
+          weight: 15,
+          chain: "SOL",
+          description: `Very low observed activity (${sol.telemetry.recentSignaturesCount} recent signature(s)) on Solana.`
+        });
+      }
+      if (sol.telemetry.accountType === "program") {
+        signals.push({
+          code: "SMART_CONTRACT_ADDRESS",
+          severity: "info",
+          weight: 5,
+          chain: "SOL",
+          description: "Target address is an executable Solana program rather than a user wallet."
+        });
+      }
+    }
+    for (const cp of sol.flaggedCounterparties) {
+      signals.push({
+        code: cp.category === "sanctioned_entity" ? "DIRECT_1HOP_SANCTIONS_HIT" : "DIRECT_1HOP_SCAM_HIT",
+        severity: cp.category === "sanctioned_entity" ? "critical" : "high",
+        weight: cp.category === "sanctioned_entity" ? 85 : 70,
+        chain: "SOL",
+        description: `Direct 1-hop Solana transaction counterparty ${cp.address} flagged by ${cp.source} (${cp.label}).`
+      });
+    }
+  } else if (sRes.detectedChain === "EVM" || Object.keys(DEFAULT_EVM_RPCS).includes(sRes.detectedChain)) {
+    const evmChains = resolveEvmChains(sRes.detectedChain, input);
+    const reports = await Promise.all(
+      evmChains.map((c) => inspectEvmChain(input.address, c, env, fetchFn, timeoutMs))
+    );
+    const okReports = reports.filter((r) => r.status === "ok");
+    onchain = {
+      status: okReports.length === reports.length ? "ok" : okReports.length > 0 ? "partial" : "unavailable",
+      chainsChecked: reports,
+      flaggedCounterparties: [],
+      note: okReports.length > 0 ? "Checked public EVM RPCs for nonce, native balance, contract bytecode, and EIP-7702 delegation." : "EVM public RPCs unavailable; offline sanctions and threat-intel verdicts remain valid."
+    };
+    if (okReports.length > 0) {
+      const totalTxCount = okReports.reduce((sum, r) => sum + (r.txCount ?? 0), 0);
+      const anyBalance = okReports.some((r) => r.nativeBalance && r.nativeBalance !== "0");
+      if (totalTxCount === 0 && !anyBalance) {
+        signals.push({
+          code: "EMPTY_DORMANT_WALLET",
+          severity: "medium",
+          weight: 25,
+          description: `Zero nonce and zero native balance across checked EVM chains (${okReports.map((r) => r.chain).join(", ")}).`
+        });
+      } else if (totalTxCount <= 2) {
+        signals.push({
+          code: "LOW_HISTORY_WALLET",
+          severity: "low",
+          weight: 15,
+          description: `Low observed outgoing nonce (${totalTxCount} tx) across checked EVM chains.`
+        });
+      }
+      for (const r of okReports) {
+        if (r.accountType === "eip7702_delegated") {
+          signals.push({
+            code: "EIP7702_DELEGATED_EOA",
+            severity: "medium",
+            weight: 35,
+            chain: r.chain,
+            description: `Address has EIP-7702 code delegation on ${r.chain}; verify delegated contract before signing or sending.`
+          });
+        } else if (r.accountType === "contract") {
+          signals.push({
+            code: "SMART_CONTRACT_ADDRESS",
+            severity: "info",
+            weight: 5,
+            chain: r.chain,
+            description: `Address is a deployed smart contract on ${r.chain}.`
+          });
+        }
+      }
+    }
+  } else {
+    onchain = {
+      status: "skipped",
+      chainsChecked: [],
+      flaggedCounterparties: [],
+      note: `Live RPC telemetry not configured for chain '${sRes.detectedChain}'; offline sanctions and threat-intel checks completed.`
+    };
+  }
+  const maxWeight = signals.reduce((m, s) => Math.max(m, s.weight), 0);
+  const additive = signals.filter((s) => s.weight < 80).reduce((acc, s) => acc + s.weight, 0);
+  const riskScore = Math.min(100, Math.max(maxWeight, additive));
+  let verdict;
+  let riskLevel;
+  let recommendation;
+  if (riskScore >= 80) {
+    verdict = "BLOCK";
+    riskLevel = "critical";
+    recommendation = "Do NOT transact. Address matches an official sanctions list, verified phishing/drainer database, or sanctioned 1-hop counterparty.";
+  } else if (riskScore >= 50) {
+    verdict = "REVIEW";
+    riskLevel = "high";
+    recommendation = "Hold transaction for manual compliance review before sending or accepting funds.";
+  } else if (riskScore >= 20) {
+    verdict = "CAUTION";
+    riskLevel = "medium";
+    recommendation = "No sanctions or phishing hits, but on-chain heuristics indicate limited history, delegation, or an empty wallet. Verify counterparty identity.";
+  } else {
+    verdict = "ALLOW";
+    riskLevel = "low";
+    recommendation = "Clear across official sanctions lists, ScamSniffer threat intel, and checked on-chain signals.";
+  }
+  const tiStatus = threatIntelIndex.getStatus();
+  return {
+    address: sRes.address,
+    detectedChain: sRes.detectedChain,
+    verdict,
+    riskLevel,
+    riskScore,
+    recommendation,
+    sanctions: {
+      verdict: sRes.verdict,
+      matches: sRes.matches
+    },
+    threatIntel: {
+      flagged: threatHits.length > 0,
+      hits: threatHits
+    },
+    onchain,
+    signals,
+    receipt: {
+      ...sRes.receipt,
+      threatIntelDigest: tiStatus.digest,
+      engineVersion: env.APP_VERSION || "0.2.0"
+    }
+  };
+}
+
 // sanctionsguard/src/keys/usdc-keys.ts
-import { createHash as createHash2, randomBytes as randomBytes2 } from "node:crypto";
+import { createHash as createHash3, randomBytes as randomBytes2 } from "node:crypto";
 
 // sanctionsguard/src/keys/polar-keys.ts
 var POLAR_ORG_ID = "7b94deb2-f8f5-4248-a1f7-4692422053f1";
@@ -1077,7 +1582,7 @@ var DEFAULT_BASE_RPC = "https://mainnet.base.org";
 var MIN_CLAIM_MICRO_USDC = 1e5;
 var KEY_PREFIX_TOKEN = "sg_live_";
 async function sha256Hex(input) {
-  return createHash2("sha256").update(input, "utf8").digest("hex");
+  return createHash3("sha256").update(input, "utf8").digest("hex");
 }
 function generateApiKey() {
   return `${KEY_PREFIX_TOKEN}${randomBytes2(18).toString("hex")}`;
@@ -1613,7 +2118,7 @@ var MCP_TOOLS = [
   {
     name: "screen_crypto_wallet",
     title: "Screen Crypto Wallet Against OFAC/UN Sanctions",
-    description: "Paid ($0.01 USDC via x402 or X-API-Key). Performs exact O(1) lookup of a cryptocurrency wallet address (EVM/ETH/Base, BTC, TRX, SOL, LTC, etc.) against extracted official OFAC/UN sanctioned digital currency addresses. Returns JSON { address, detectedChain, verdict (MATCH|CLEAR), riskScore (0|100), matches[], receipt }. Returns HTTP 402 if unpaid or error JSON (never charged) on invalid address.",
+    description: "Paid ($0.01 USDC via x402 or X-API-Key). Performs exact O(1) lookup of a cryptocurrency wallet address (EVM/ETH/Base, BTC, TRX, SOL, LTC, etc.) against extracted official OFAC/UN sanctioned digital currency addresses plus ScamSniffer phishing/drainer threat intel. Returns JSON { address, detectedChain, verdict (MATCH|CLEAR), riskScore (0|100), matches[], threatIntelHits?, receipt }. Returns HTTP 402 if unpaid or error JSON (never charged) on invalid address.",
     inputSchema: {
       type: "object",
       required: ["address"],
@@ -1639,6 +2144,50 @@ var MCP_TOOLS = [
       destructiveHint: false,
       idempotentHint: true,
       openWorldHint: false
+    }
+  },
+  {
+    name: "assess_wallet_risk",
+    title: "Assess Pre-Flight Crypto Wallet Risk (Level 1.5 AML)",
+    description: "Paid ($0.02 USDC via x402 or X-API-Key). Level 1.5 pre-flight wallet AML & risk check combining OFAC/UN/EU/UK sanctions, ScamSniffer phishing/drainer blacklist, live public RPC telemetry (EOA vs contract vs EIP-7702 delegation, outgoing nonce, native balance), and Solana 1-hop counterparty screening. Returns JSON { address, detectedChain, verdict (BLOCK|REVIEW|CAUTION|ALLOW), riskLevel, riskScore (0-100), recommendation, sanctions, threatIntel, onchain, signals[], receipt }. Returns HTTP 402 if unpaid or error JSON (never charged) on invalid address.",
+    inputSchema: {
+      type: "object",
+      required: ["address"],
+      properties: {
+        address: {
+          type: "string",
+          description: "Cryptocurrency wallet address to risk-score (>= 20 chars, e.g. '0x09E9519dC2b8492E5A272945e15d70199B8aF6B4' or Solana pubkey)."
+        },
+        chain: {
+          type: "string",
+          description: "Optional primary chain hint ('ETH', 'BASE', 'ARB', 'OPT', 'POLYGON', 'SOL'). Auto-detected if omitted."
+        },
+        chains: {
+          type: "array",
+          items: { type: "string", enum: ["ETH", "BASE", "ARB", "OPT", "POLYGON", "SOL"] },
+          description: "Optional list of EVM chains to inspect via public RPC (default ['ETH', 'BASE'])."
+        },
+        lists: {
+          type: "array",
+          items: { type: "string", enum: ["OFAC", "UN", "EU", "UK"] },
+          description: "Optional subset of official sanctions lists to check. Defaults to all 4 lists."
+        },
+        includeOnchain: {
+          type: "boolean",
+          description: "Set false for offline-only sanctions + ScamSniffer evaluation (default true)."
+        },
+        checkCounterparties: {
+          type: "boolean",
+          description: "Inspect recent Solana 1-hop counterparties against sanctions & threat intel (default true)."
+        }
+      }
+    },
+    annotations: {
+      title: "Assess Pre-Flight Crypto Wallet Risk (Level 1.5 AML)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true
     }
   },
   {
@@ -1726,7 +2275,7 @@ var MCP_TOOLS = [
     }
   }
 ];
-async function handleMcpJsonRpc(body, headers, origin, env, store, index, routeSpecs, fetchFn = fetch) {
+async function handleMcpJsonRpc(body, headers, origin, env, store, index, threatIntel, routeSpecs, fetchFn = fetch) {
   const id = body.id ?? null;
   const method = body.method;
   if (method === "initialize") {
@@ -1738,7 +2287,7 @@ async function handleMcpJsonRpc(body, headers, origin, env, store, index, routeS
         result: {
           protocolVersion: "2025-03-26",
           capabilities: { tools: {} },
-          serverInfo: { name: "SanctionsGuard", version: env.APP_VERSION || "0.1.0" }
+          serverInfo: { name: "SanctionsGuard", version: env.APP_VERSION || "0.2.0" }
         }
       }
     };
@@ -1762,6 +2311,7 @@ async function handleMcpJsonRpc(body, headers, origin, env, store, index, routeS
   if (toolName === "get_sanctionsguard_info") {
     await store.recordMetric("/mcp:get_sanctionsguard_info", "free");
     const status = index.getSourcesStatus();
+    const ti = threatIntel.getStatus();
     return {
       status: 200,
       body: {
@@ -1774,16 +2324,20 @@ async function handleMcpJsonRpc(body, headers, origin, env, store, index, routeS
               text: JSON.stringify(
                 {
                   service: "SanctionsGuard",
-                  version: env.APP_VERSION || "0.1.0",
+                  version: env.APP_VERSION || "0.2.0",
                   endpoint: origin,
                   brandPortal: "https://digitalfuture.cloud.run",
                   coveredLists: ["OFAC SDN", "UN Consolidated", "EU FSF", "UK FCDO"],
+                  threatIntelSources: ti.sources.map((s) => `${s.name} (${s.count})`),
                   totalEntities: status.totalEntities,
                   totalWallets: status.totalWallets,
+                  threatIntelAddresses: ti.totalAddresses,
                   datasetDigest: status.datasetDigest,
+                  threatIntelDigest: ti.digest,
                   pricingUsd: {
                     screen_sanctions_entity: 0.01,
                     screen_crypto_wallet: 0.01,
+                    assess_wallet_risk: 0.02,
                     screen_sanctions_batch: 0.05
                   },
                   paymentRails: {
@@ -1813,7 +2367,18 @@ async function handleMcpJsonRpc(body, headers, origin, env, store, index, routeS
       body: {
         jsonrpc: "2.0",
         id,
-        result: { content: [{ type: "text", text: JSON.stringify(index.getSourcesStatus(), null, 2) }] }
+        result: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                { ...index.getSourcesStatus(), threatIntel: threatIntel.getStatus() },
+                null,
+                2
+              )
+            }
+          ]
+        }
       }
     };
   }
@@ -1855,7 +2420,16 @@ async function handleMcpJsonRpc(body, headers, origin, env, store, index, routeS
     },
     screen_crypto_wallet: {
       route: "/v1/screen/wallet",
-      run: () => index.screenWallet(args)
+      run: () => {
+        const wInput = args;
+        const wRes = index.screenWallet(wInput);
+        const tiHits = threatIntel.checkAddress(wInput.address);
+        return tiHits.length > 0 ? { ...wRes, threatIntelHits: tiHits } : wRes;
+      }
+    },
+    assess_wallet_risk: {
+      route: "/v1/screen/wallet/risk",
+      run: () => assessWalletRisk(args, index, threatIntel, env, fetchFn)
     },
     screen_sanctions_batch: {
       route: "/v1/screen/batch",
@@ -1896,7 +2470,7 @@ async function handleMcpJsonRpc(body, headers, origin, env, store, index, routeS
   }
   let output;
   try {
-    output = target.run();
+    output = await target.run();
   } catch (err) {
     await store.recordMetric(metricKey, "error");
     return {
@@ -1947,9 +2521,9 @@ async function handleMcpJsonRpc(body, headers, origin, env, store, index, routeS
 function buildAgentCard(origin, env) {
   return {
     name: env.APP_NAME || "SanctionsGuard",
-    description: "Real-time sanctions & crypto AML screening against official US OFAC SDN, UN Security Council, EU FSF, and UK FCDO lists with SHA-256 compliance receipts. Dual-rail x402 v2 USDC + Polar.sh + Remote MCP.",
+    description: "Real-time sanctions & crypto AML screening (Level 1.5) against official US OFAC SDN, UN Security Council, EU FSF, UK FCDO, ScamSniffer phishing/drainer intel, and live public RPC pre-flight wallet checks with SHA-256 receipts. Dual-rail x402 v2 USDC + Polar.sh + Remote MCP.",
     url: origin,
-    version: env.APP_VERSION || "0.1.0",
+    version: env.APP_VERSION || "0.2.0",
     provider: { organization: "DigitalFuture", url: "https://digitalfuture.cloud.run" },
     capabilities: { streaming: false, pushNotifications: false },
     skills: [
@@ -1960,8 +2534,13 @@ function buildAgentCard(origin, env) {
       },
       {
         id: "screen_crypto_wallet",
-        name: "Screen Crypto Wallet Against OFAC/UN",
-        description: "Exact O(1) EVM/BTC/TRX/SOL wallet lookup against sanctioned addresses ($0.01)."
+        name: "Screen Crypto Wallet Against OFAC/UN & ScamSniffer",
+        description: "Exact O(1) EVM/BTC/TRX/SOL wallet lookup against sanctioned & phishing addresses ($0.01)."
+      },
+      {
+        id: "assess_wallet_risk",
+        name: "Assess Pre-Flight Crypto Wallet Risk (Level 1.5)",
+        description: "Composite 0-100 risk score combining sanctions, ScamSniffer, RPC telemetry & Solana 1-hop checks ($0.02)."
       },
       {
         id: "screen_sanctions_batch",
@@ -1979,7 +2558,7 @@ function buildX402DiscoveryJson(origin, specs, env) {
   return {
     x402Version: 2,
     service: env.APP_NAME || "SanctionsGuard",
-    version: env.APP_VERSION || "0.1.0",
+    version: env.APP_VERSION || "0.2.0",
     resources: specs.map((s) => ({
       url: `${origin}${s.path}`,
       method: s.method,
@@ -2023,9 +2602,9 @@ function buildOpenApiJson(origin, specs, env) {
   return {
     openapi: "3.1.0",
     info: {
-      title: "SanctionsGuard \u2014 OFAC, UN, EU & UK Sanctions & Crypto AML API",
-      version: env.APP_VERSION || "0.1.0",
-      description: "Zero-dependency real-time sanctions and crypto wallet AML screening against official public-domain government lists (US OFAC SDN, UN Security Council Consolidated, EU FSF, UK FCDO). Supports x402 v2 (Base & Solana USDC), Polar.sh DF_LIVE_ prepaid keys, and Remote MCP.",
+      title: "SanctionsGuard \u2014 OFAC, UN, EU & UK Sanctions & Level 1.5 Crypto AML API",
+      version: env.APP_VERSION || "0.2.0",
+      description: "Zero-dependency real-time sanctions and Level 1.5 crypto wallet AML screening against official government lists (US OFAC SDN, UN Consolidated, EU FSF, UK FCDO), ScamSniffer phishing/drainer threat intel, and live public RPC telemetry (EOA/contract/EIP-7702/Solana 1-hop). Supports x402 v2 (Base & Solana USDC), Polar.sh DF_LIVE_ prepaid keys, and Remote MCP.",
       contact: {
         name: "DigitalFuture",
         url: "https://digitalfuture.cloud.run",
@@ -2040,29 +2619,33 @@ function buildLlmsTxt(origin) {
   return `# SanctionsGuard \u2014 OFAC, UN, EU & UK Sanctions & Crypto AML API
 > Zero-dependency real-time compliance screening for AI agents, DeFi workflows, and fintech pipelines.
 
-## Official Public-Domain Sources (Refreshed Every 6 Hours)
+## Official & Open Threat-Intel Sources
 - US Treasury OFAC SDN + ALT CSV (with extracted crypto wallet addresses)
 - UN Security Council Consolidated XML
 - EU Financial Sanctions CSV (FSF)
 - UK FCDO Sanctions List CSV
+- ScamSniffer Phishing & Wallet Drainer Address Blacklist (2,530+ EVM addresses)
+- Live Public RPC Telemetry (ETH, Base, Arbitrum, Optimism, Polygon, Solana 1-hop)
 
 ## Endpoints
 - GET  ${origin}/health \u2014 status & live dataset counts
-- GET  ${origin}/v1/sources/status \u2014 per-list refresh status & SHA-256 dataset digest
-- POST ${origin}/demo/screen \u2014 free single entity/wallet preview
+- GET  ${origin}/v1/sources/status \u2014 per-list refresh status & SHA-256 dataset digests
+- POST ${origin}/demo/screen \u2014 free single entity, wallet, or wallet_risk preview
 - POST ${origin}/v1/screen/entity \u2014 $0.01 USDC (fuzzy Jaro-Winkler + Jaccard match)
-- POST ${origin}/v1/screen/wallet \u2014 $0.01 USDC (exact O(1) crypto wallet match)
+- POST ${origin}/v1/screen/wallet \u2014 $0.01 USDC (exact O(1) sanctions + ScamSniffer match)
+- POST ${origin}/v1/screen/wallet/risk \u2014 $0.02 USDC (Level 1.5 pre-flight AML risk, RPC telemetry & Solana 1-hop)
 - POST ${origin}/v1/screen/batch \u2014 $0.05 USDC (up to 50 mixed entities & wallets)
 - POST ${origin}/v1/keys/claim \u2014 free Base USDC (>= $0.10) prepaid sg_live_ key claim
 - GET  ${origin}/v1/keys/balance \u2014 free balance check (sg_live_ or DF_LIVE_)
-- POST ${origin}/mcp \u2014 Remote Streamable HTTP MCP (7 TDQS 4.5+ verb_noun tools)
+- POST ${origin}/mcp \u2014 Remote Streamable HTTP MCP (8 TDQS 4.5+ verb_noun tools)
 
 ## Card Checkout (No Crypto Wallet Required)
 ${POLAR_CHECKOUT_URL}
 `;
 }
 function renderLandingHtml(origin, env, stats) {
-  const version = env.APP_VERSION || "0.1.0";
+  const version = env.APP_VERSION || "0.2.0";
+  const threatIntelCount = stats.threatIntelCount ?? 0;
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -2112,8 +2695,8 @@ function renderLandingHtml(origin, env, stats) {
     <div class="grid">
       <div class="stat"><div class="val">${stats.totalEntities.toLocaleString()}</div><div class="lbl">Indexed Entities &amp; Aliases</div></div>
       <div class="stat"><div class="val">${stats.totalWallets.toLocaleString()}</div><div class="lbl">Sanctioned Crypto Wallets</div></div>
-      <div class="stat"><div class="val">4 Lists</div><div class="lbl">OFAC \xB7 UN \xB7 EU \xB7 UK (6h refresh)</div></div>
-      <div class="stat"><div class="val">$0.01</div><div class="lbl">Per Screen (x402 / Polar Key)</div></div>
+      <div class="stat"><div class="val">${threatIntelCount.toLocaleString()}</div><div class="lbl">ScamSniffer Phishing/Drainers</div></div>
+      <div class="stat"><div class="val">$0.01\u2013$0.02</div><div class="lbl">Per Screen / Level 1.5 Risk</div></div>
     </div>
 
     <div class="card">
@@ -2121,12 +2704,13 @@ function renderLandingHtml(origin, env, stats) {
       <div class="demo-row">
         <select id="mode">
           <option value="entity">Entity / Person Name</option>
-          <option value="wallet">Crypto Wallet Address</option>
+          <option value="wallet">Crypto Wallet (O(1) Lookup)</option>
+          <option value="wallet_risk">Pre-Flight Wallet Risk (Level 1.5)</option>
         </select>
         <input id="query" type="text" value="Lazarus Group" placeholder="Name or 0x... / BTC / TRX / SOL address" />
         <button class="btn" id="runBtn">Screen Now</button>
       </div>
-      <pre id="out">Click "Screen Now" to test live fuzzy entity matching or exact O(1) wallet screening.</pre>
+      <pre id="out">Click "Screen Now" to test live fuzzy entity matching, exact wallet screening, or Level 1.5 pre-flight AML risk scoring.</pre>
     </div>
 
     <div class="card">
@@ -2134,10 +2718,11 @@ function renderLandingHtml(origin, env, stats) {
       <table>
         <thead><tr><th>HTTP Route</th><th>MCP Tool (verb_noun)</th><th>Price</th><th>Description</th></tr></thead>
         <tbody>
-          <tr><td><code>POST /demo/screen</code></td><td>\u2014</td><td><strong>Free</strong></td><td>Single entity or wallet preview</td></tr>
-          <tr><td><code>GET /v1/sources/status</code></td><td><code>get_sanctions_sources</code></td><td><strong>Free</strong></td><td>Live list counts, timestamps &amp; SHA-256 digest</td></tr>
+          <tr><td><code>POST /demo/screen</code></td><td>\u2014</td><td><strong>Free</strong></td><td>Single entity, wallet, or Level 1.5 wallet risk preview</td></tr>
+          <tr><td><code>GET /v1/sources/status</code></td><td><code>get_sanctions_sources</code></td><td><strong>Free</strong></td><td>Live list counts, threat intel &amp; SHA-256 digests</td></tr>
           <tr><td><code>POST /v1/screen/entity</code></td><td><code>screen_sanctions_entity</code></td><td><strong>$0.01</strong></td><td>Fuzzy Jaro-Winkler + Jaccard match across OFAC/UN/EU/UK</td></tr>
-          <tr><td><code>POST /v1/screen/wallet</code></td><td><code>screen_crypto_wallet</code></td><td><strong>$0.01</strong></td><td>Exact O(1) lookup across sanctioned crypto addresses</td></tr>
+          <tr><td><code>POST /v1/screen/wallet</code></td><td><code>screen_crypto_wallet</code></td><td><strong>$0.01</strong></td><td>Exact O(1) lookup across sanctioned &amp; ScamSniffer addresses</td></tr>
+          <tr><td><code>POST /v1/screen/wallet/risk</code></td><td><code>assess_wallet_risk</code></td><td><strong>$0.02</strong></td><td>Level 1.5 risk: sanctions + ScamSniffer + RPC + Solana 1-hop</td></tr>
           <tr><td><code>POST /v1/screen/batch</code></td><td><code>screen_sanctions_batch</code></td><td><strong>$0.05</strong></td><td>Batch screen up to 50 mixed entities &amp; wallets</td></tr>
           <tr><td><code>POST /v1/keys/claim</code></td><td><code>claim_usdc_api_key</code></td><td><strong>Free</strong></td><td>Claim prepaid <code>sg_live_</code> key from Base USDC transfer</td></tr>
         </tbody>
@@ -2183,7 +2768,7 @@ function renderLandingHtml(origin, env, stats) {
       }
     });
     document.getElementById('mode').addEventListener('change', (e) => {
-      document.getElementById('query').value = e.target.value === 'wallet'
+      document.getElementById('query').value = (e.target.value === 'wallet' || e.target.value === 'wallet_risk')
         ? '0x098B716B8Aaf21512996dC57EB0615e2383E2f96'
         : 'Lazarus Group';
     });
@@ -2193,7 +2778,7 @@ function renderLandingHtml(origin, env, stats) {
 }
 
 // sanctionsguard/src/server.ts
-var __dirname = path2.dirname(fileURLToPath2(import.meta.url));
+var __dirname = path3.dirname(fileURLToPath3(import.meta.url));
 var MAX_BODY_BYTES = 2 * 1024 * 1024;
 var REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1e3;
 var ROUTE_SPECS = {
@@ -2221,7 +2806,7 @@ var ROUTE_SPECS = {
     method: "POST",
     priceMicroUsdc: 1e4,
     // $0.01 USDC
-    description: "Exact O(1) cryptocurrency wallet screening (EVM/ETH/Base, BTC, TRX, SOL, LTC) against extracted OFAC & UN sanctioned digital currency addresses.",
+    description: "Exact O(1) cryptocurrency wallet screening (EVM/ETH/Base, BTC, TRX, SOL, LTC) against extracted OFAC & UN sanctioned addresses plus ScamSniffer phishing/drainer threat intel.",
     inputSchema: {
       type: "object",
       required: ["address"],
@@ -2236,6 +2821,33 @@ var ROUTE_SPECS = {
       detectedChain: "EVM",
       verdict: "MATCH",
       riskScore: 100
+    }
+  },
+  "/v1/screen/wallet/risk": {
+    path: "/v1/screen/wallet/risk",
+    method: "POST",
+    priceMicroUsdc: 2e4,
+    // $0.02 USDC
+    description: "Level 1.5 pre-flight crypto wallet AML & risk check combining OFAC/UN/EU/UK sanctions, ScamSniffer phishing/drainer blacklist, live public RPC telemetry (EOA/contract/EIP-7702/nonce/balance), and Solana 1-hop counterparty screening.",
+    inputSchema: {
+      type: "object",
+      required: ["address"],
+      properties: {
+        address: { type: "string" },
+        chain: { type: "string" },
+        chains: { type: "array", items: { type: "string", enum: ["ETH", "BASE", "ARB", "OPT", "POLYGON", "SOL"] } },
+        lists: { type: "array", items: { type: "string", enum: ["OFAC", "UN", "EU", "UK"] } },
+        includeOnchain: { type: "boolean" },
+        checkCounterparties: { type: "boolean" }
+      }
+    },
+    outputExample: {
+      address: "0x09E9519dC2b8492E5A272945e15d70199B8aF6B4",
+      detectedChain: "EVM",
+      verdict: "CAUTION",
+      riskLevel: "medium",
+      riskScore: 25,
+      signals: []
     }
   },
   "/v1/screen/batch": {
@@ -2302,12 +2914,13 @@ function getOrigin(req, env) {
 function createSanctionsGuardServer(deps = {}) {
   const store = deps.store ?? new MemorySanctionsStore();
   const index = deps.index ?? new SanctionsIndex();
+  const threatIntel = deps.threatIntel ?? new ThreatIntelIndex();
   const fetchFn = deps.fetchFn ?? fetch;
   const env = deps.env ?? process.env;
   let faviconBuf = null;
-  for (const cand of [path2.join(__dirname, "favicon.ico"), path2.join(__dirname, "..", "favicon.ico")]) {
-    if (fs2.existsSync(cand)) {
-      faviconBuf = fs2.readFileSync(cand);
+  for (const cand of [path3.join(__dirname, "favicon.ico"), path3.join(__dirname, "..", "favicon.ico")]) {
+    if (fs3.existsSync(cand)) {
+      faviconBuf = fs3.readFileSync(cand);
       break;
     }
   }
@@ -2323,8 +2936,9 @@ function createSanctionsGuardServer(deps = {}) {
     }
     if (method === "GET" && pathname === "/") {
       const stats = index.getSourcesStatus();
+      const tiStats = threatIntel.getStatus();
       res.writeHead(200, { ...CORS_HEADERS, "Content-Type": "text/html; charset=utf-8" });
-      res.end(renderLandingHtml(origin, env, stats));
+      res.end(renderLandingHtml(origin, env, { ...stats, threatIntelCount: tiStats.totalAddresses }));
       return;
     }
     if (method === "GET" && pathname === "/favicon.ico") {
@@ -2339,22 +2953,28 @@ function createSanctionsGuardServer(deps = {}) {
     }
     if (method === "GET" && pathname === "/health") {
       const status = index.getSourcesStatus();
+      const ti = threatIntel.getStatus();
       sendJson(res, 200, {
         status: "ok",
         name: env.APP_NAME || "SanctionsGuard",
-        version: env.APP_VERSION || "0.1.0",
+        version: env.APP_VERSION || "0.2.0",
         x402Enabled: env.X402_ENABLED !== "false",
         lists: ["OFAC", "UN", "EU", "UK"],
         totalEntities: status.totalEntities,
         totalWallets: status.totalWallets,
+        threatIntelAddresses: ti.totalAddresses,
         datasetDigest: status.datasetDigest,
+        threatIntelDigest: ti.digest,
         metrics: await store.getMetricsSummary()
       });
       return;
     }
     if (method === "GET" && pathname === "/v1/sources/status") {
       await store.recordMetric("/v1/sources/status", "free");
-      sendJson(res, 200, index.getSourcesStatus());
+      sendJson(res, 200, {
+        ...index.getSourcesStatus(),
+        threatIntel: threatIntel.getStatus()
+      });
       return;
     }
     if (method === "GET" && pathname === "/.well-known/agent.json") {
@@ -2396,7 +3016,27 @@ function createSanctionsGuardServer(deps = {}) {
       try {
         const type = String(body.type || "entity").toLowerCase();
         const query = String(body.query ?? body.name ?? body.address ?? "").trim();
-        const result = type === "wallet" ? index.screenWallet({ address: query, chain: typeof body.chain === "string" ? body.chain : void 0 }) : index.screenEntity({ name: query, limit: 5 });
+        let result;
+        if (type === "wallet_risk") {
+          result = await assessWalletRisk(
+            {
+              address: query,
+              chain: typeof body.chain === "string" ? body.chain : void 0,
+              includeOnchain: body.includeOnchain !== false,
+              checkCounterparties: body.checkCounterparties !== false
+            },
+            index,
+            threatIntel,
+            env,
+            fetchFn
+          );
+        } else if (type === "wallet") {
+          const wRes = index.screenWallet({ address: query, chain: typeof body.chain === "string" ? body.chain : void 0 });
+          const tiHits = threatIntel.checkAddress(query);
+          result = tiHits.length > 0 ? { ...wRes, threatIntelHits: tiHits } : wRes;
+        } else {
+          result = index.screenEntity({ name: query, limit: 5 });
+        }
         await store.recordMetric("/demo/screen", "free");
         sendJson(res, 200, result);
         return;
@@ -2437,7 +3077,7 @@ function createSanctionsGuardServer(deps = {}) {
         sendJson(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
         return;
       }
-      const resp = await handleMcpJsonRpc(rpcBody, req.headers, origin, env, store, index, ROUTE_SPECS, fetchFn);
+      const resp = await handleMcpJsonRpc(rpcBody, req.headers, origin, env, store, index, threatIntel, ROUTE_SPECS, fetchFn);
       sendJson(res, resp.status, resp.body);
       return;
     }
@@ -2468,7 +3108,12 @@ function createSanctionsGuardServer(deps = {}) {
         if (pathname === "/v1/screen/entity") {
           result = index.screenEntity(body);
         } else if (pathname === "/v1/screen/wallet") {
-          result = index.screenWallet(body);
+          const wInput = body;
+          const wRes = index.screenWallet(wInput);
+          const tiHits = threatIntel.checkAddress(wInput.address);
+          result = tiHits.length > 0 ? { ...wRes, threatIntelHits: tiHits } : wRes;
+        } else if (pathname === "/v1/screen/wallet/risk") {
+          result = await assessWalletRisk(body, index, threatIntel, env, fetchFn);
         } else {
           result = index.screenBatch(body);
         }
@@ -2505,20 +3150,23 @@ if (isMain) {
   const port = Number(process.env.PORT || 8080);
   const env = process.env;
   const index = new SanctionsIndex({ loadBundledSnapshot: true });
+  const threatIntel = new ThreatIntelIndex({ loadBundledSnapshot: true });
   const initSt = index.getSourcesStatus();
-  const server = createSanctionsGuardServer({ index, env });
+  const tiSt = threatIntel.getStatus();
+  const server = createSanctionsGuardServer({ index, threatIntel, env });
   server.listen(port, "0.0.0.0", () => {
     console.log(
-      `SanctionsGuard listening on http://0.0.0.0:${port} (entities=${initSt.totalEntities}, wallets=${initSt.totalWallets})`
+      `SanctionsGuard v${env.APP_VERSION || "0.2.0"} listening on http://0.0.0.0:${port} (entities=${initSt.totalEntities}, wallets=${initSt.totalWallets}, threatIntel=${tiSt.totalAddresses})`
     );
   });
   if ((process.env.ENABLE_BACKGROUND_REFRESH || "") === "true" && env.DISABLE_LIVE_REFRESH !== "true") {
-    void index.refreshLiveSources(fetch).then(() => {
+    void Promise.all([index.refreshLiveSources(fetch), threatIntel.refreshLive(fetch)]).then(() => {
       const st = index.getSourcesStatus();
-      console.log(`Initial sanctions refresh complete: entities=${st.totalEntities} wallets=${st.totalWallets}`);
+      const ti = threatIntel.getStatus();
+      console.log(`Initial refresh complete: entities=${st.totalEntities} wallets=${st.totalWallets} threatIntel=${ti.totalAddresses}`);
     });
     const timer = setInterval(() => {
-      void index.refreshLiveSources(fetch);
+      void Promise.all([index.refreshLiveSources(fetch), threatIntel.refreshLive(fetch)]);
     }, REFRESH_INTERVAL_MS);
     timer.unref?.();
   }

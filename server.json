@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.digitalfuture/sanctionsguard-x402",
   "title": "SanctionsGuard — OFAC, UN, EU & UK Sanctions & Crypto AML",
-  "description": "Screen entities & crypto wallets against live OFAC, UN, EU & UK sanctions via x402 & MCP.",
-  "version": "0.1.0",
+  "description": "Screen OFAC/UN/EU/UK sanctions, ScamSniffer drainers & wallet AML risk via x402 & MCP.",
+  "version": "0.2.0",
   "repository": {
     "url": "https://github.com/digitalfuture/sanctionsguard-x402",
     "source": "github"

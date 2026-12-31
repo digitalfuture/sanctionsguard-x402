@@ -1,17 +1,18 @@
-# SanctionsGuard — OFAC, UN, EU & UK Sanctions & Crypto AML (`x402 v2` + Remote MCP)
+# SanctionsGuard `v0.2.0` — OFAC, UN, EU & UK Sanctions & Level 1.5 Crypto AML (`x402 v2` + Remote MCP)
 
 [![Glama MCP Connector](https://glama.ai/mcp/connectors/io.github.digitalfuture/sanctionsguard-x402/badges/score.svg)](https://glama.ai/mcp/connectors/io.github.digitalfuture/sanctionsguard-x402)
 [![SanctionsGuard — Serverdex Report Card](https://serverdex.io/server/io-github-digitalfuture-sanctionsguard-x402/report-badge.svg)](https://serverdex.io/server/io-github-digitalfuture-sanctionsguard-x402?utm_source=report-badge)
 
-Zero-dependency Node.js real-time sanctions and crypto-wallet AML screener engineered for **Google Cloud Run Starter Tier** (`--no-build`), DeFi agents, compliance workflows, and Remote MCP clients. Follows the **DigitalFuture TDQS 4.5+ standard** (`7/7` `verb_noun` annotated MCP tools).
+Zero-dependency Node.js real-time sanctions and **Level 1.5 pre-flight crypto-wallet AML & risk screener** engineered for **Google Cloud Run Starter Tier** (`--no-build`), DeFi agents, compliance workflows, and Remote MCP clients. Follows the **DigitalFuture TDQS 4.5+ standard** (`8/8` `verb_noun` annotated MCP tools).
 
-## Official Public-Domain Data Sources (Auto-Refreshed Every 6 Hours)
-- **US Treasury OFAC SDN + ALT CSV** (`sdn.csv` & `alt.csv` — includes extracted `Digital Currency Address` crypto wallets)
-- **UN Security Council Consolidated XML** (`consolidated.xml`)
-- **EU Financial Sanctions CSV** (`FSF`)
-- **UK FCDO Sanctions List CSV** (`UK-Sanctions-List.csv`)
+## Official & Open Threat-Intel Data Sources
+- **US Treasury OFAC SDN + ALT CSV** (`18,544` entities + extracted `Digital Currency Address` crypto wallets)
+- **UN Security Council Consolidated XML** (`281` entities)
+- **EU Financial Sanctions CSV** (`FSF`) & **UK FCDO Sanctions List CSV**
+- **ScamSniffer Phishing & Drainer Blacklist** (`2,530` verified EVM phishing/drainer addresses in `data/threat-intel.json.gz`)
+- **Live Public RPC Pre-Flight Telemetry** (`ETH`, `Base`, `Arbitrum`, `Optimism`, `Polygon` nonce/balance/contract/EIP-7702 + `Solana` 1-hop counterparty screening)
 
-Every screening response includes a deterministic SHA-256 `datasetDigest`, `receiptId`, timestamp, and `listsChecked` audit receipt.
+Every screening response includes a deterministic SHA-256 `datasetDigest`, `threatIntelDigest`, `receiptId`, timestamp, and `listsChecked` audit receipt.
 
 ## Payment Options
 - **Card / Apple Pay (`$5 / $10 / $20`, shared across all 11 DigitalFuture APIs):** [Polar.sh Checkout](https://buy.polar.sh/polar_cl_FJa66QZyMpP1QpVxGxYcrYiz4Qd4GBmGywNSV1uySi6) → `X-API-Key: DF_LIVE_-...`
@@ -29,7 +30,8 @@ Every screening response includes a deterministic SHA-256 `datasetDigest`, `rece
 | `POST /demo/screen` | — | **Free** | Preview single entity or wallet screening |
 | `GET /v1/sources/status` | `get_sanctions_sources` | **Free** | Per-list entity/wallet counts, digest & refresh status |
 | `POST /v1/screen/entity` | `screen_sanctions_entity` | **$0.01** | Fuzzy Jaro-Winkler + Jaccard match across OFAC, UN, EU & UK |
-| `POST /v1/screen/wallet` | `screen_crypto_wallet` | **$0.01** | Exact O(1) lookup of EVM/BTC/TRX/SOL wallet addresses |
+| `POST /v1/screen/wallet` | `screen_crypto_wallet` | **$0.01** | Exact O(1) lookup of sanctioned + ScamSniffer phishing/drainer wallets |
+| `POST /v1/screen/wallet/risk` | `assess_wallet_risk` | **$0.02** | Level 1.5 pre-flight AML risk: sanctions + ScamSniffer + RPC + Solana 1-hop |
 | `POST /v1/screen/batch` | `screen_sanctions_batch` | **$0.05** | Batch screen up to 50 mixed entities & wallets |
 | `POST /v1/keys/claim` | `claim_usdc_api_key` | **Free** | Claim prepaid `sg_live_...` key from Base USDC transfer |
 | `GET /v1/keys/balance` | `get_api_key_balance` | **Free** | Check remaining balance (`sg_live_` or `DF_LIVE_`) |

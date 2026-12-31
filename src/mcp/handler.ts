@@ -1,6 +1,8 @@
-import type { Env, ScreenBatchInput, ScreenEntityInput, ScreenWalletInput } from "../types.js";
+import type { Env, ScreenBatchInput, ScreenEntityInput, ScreenWalletInput, WalletRiskInput } from "../types.js";
 import type { SanctionsStore } from "../storage/memory.js";
 import type { SanctionsIndex } from "../engine/matcher.js";
+import type { ThreatIntelIndex } from "../engine/threat-intel.js";
+import { assessWalletRisk } from "../engine/onchain.js";
 import { enforceX402Payment, sanitizeVerifyReason, type X402RouteSpec } from "../x402/middleware.js";
 import { claimUsdcApiKey, lookupApiKeyBalance } from "../keys/usdc-keys.js";
 import { isPolarApiKey, POLAR_CHECKOUT_URL, resolvePolarApiKey } from "../keys/polar-keys.js";
@@ -97,7 +99,7 @@ export const MCP_TOOLS = [
     name: "screen_crypto_wallet",
     title: "Screen Crypto Wallet Against OFAC/UN Sanctions",
     description:
-      "Paid ($0.01 USDC via x402 or X-API-Key). Performs exact O(1) lookup of a cryptocurrency wallet address (EVM/ETH/Base, BTC, TRX, SOL, LTC, etc.) against extracted official OFAC/UN sanctioned digital currency addresses. Returns JSON { address, detectedChain, verdict (MATCH|CLEAR), riskScore (0|100), matches[], receipt }. Returns HTTP 402 if unpaid or error JSON (never charged) on invalid address.",
+      "Paid ($0.01 USDC via x402 or X-API-Key). Performs exact O(1) lookup of a cryptocurrency wallet address (EVM/ETH/Base, BTC, TRX, SOL, LTC, etc.) against extracted official OFAC/UN sanctioned digital currency addresses plus ScamSniffer phishing/drainer threat intel. Returns JSON { address, detectedChain, verdict (MATCH|CLEAR), riskScore (0|100), matches[], threatIntelHits?, receipt }. Returns HTTP 402 if unpaid or error JSON (never charged) on invalid address.",
     inputSchema: {
       type: "object",
       required: ["address"],
@@ -123,6 +125,51 @@ export const MCP_TOOLS = [
       destructiveHint: false,
       idempotentHint: true,
       openWorldHint: false,
+    },
+  },
+  {
+    name: "assess_wallet_risk",
+    title: "Assess Pre-Flight Crypto Wallet Risk (Level 1.5 AML)",
+    description:
+      "Paid ($0.02 USDC via x402 or X-API-Key). Level 1.5 pre-flight wallet AML & risk check combining OFAC/UN/EU/UK sanctions, ScamSniffer phishing/drainer blacklist, live public RPC telemetry (EOA vs contract vs EIP-7702 delegation, outgoing nonce, native balance), and Solana 1-hop counterparty screening. Returns JSON { address, detectedChain, verdict (BLOCK|REVIEW|CAUTION|ALLOW), riskLevel, riskScore (0-100), recommendation, sanctions, threatIntel, onchain, signals[], receipt }. Returns HTTP 402 if unpaid or error JSON (never charged) on invalid address.",
+    inputSchema: {
+      type: "object",
+      required: ["address"],
+      properties: {
+        address: {
+          type: "string",
+          description: "Cryptocurrency wallet address to risk-score (>= 20 chars, e.g. '0x09E9519dC2b8492E5A272945e15d70199B8aF6B4' or Solana pubkey).",
+        },
+        chain: {
+          type: "string",
+          description: "Optional primary chain hint ('ETH', 'BASE', 'ARB', 'OPT', 'POLYGON', 'SOL'). Auto-detected if omitted.",
+        },
+        chains: {
+          type: "array",
+          items: { type: "string", enum: ["ETH", "BASE", "ARB", "OPT", "POLYGON", "SOL"] },
+          description: "Optional list of EVM chains to inspect via public RPC (default ['ETH', 'BASE']).",
+        },
+        lists: {
+          type: "array",
+          items: { type: "string", enum: ["OFAC", "UN", "EU", "UK"] },
+          description: "Optional subset of official sanctions lists to check. Defaults to all 4 lists.",
+        },
+        includeOnchain: {
+          type: "boolean",
+          description: "Set false for offline-only sanctions + ScamSniffer evaluation (default true).",
+        },
+        checkCounterparties: {
+          type: "boolean",
+          description: "Inspect recent Solana 1-hop counterparties against sanctions & threat intel (default true).",
+        },
+      },
+    },
+    annotations: {
+      title: "Assess Pre-Flight Crypto Wallet Risk (Level 1.5 AML)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
     },
   },
   {
@@ -221,6 +268,7 @@ export async function handleMcpJsonRpc(
   env: Env,
   store: SanctionsStore,
   index: SanctionsIndex,
+  threatIntel: ThreatIntelIndex,
   routeSpecs: Record<string, X402RouteSpec>,
   fetchFn: typeof fetch = fetch
 ): Promise<{ status: number; body: Record<string, unknown> }> {
@@ -236,7 +284,7 @@ export async function handleMcpJsonRpc(
         result: {
           protocolVersion: "2025-03-26",
           capabilities: { tools: {} },
-          serverInfo: { name: "SanctionsGuard", version: env.APP_VERSION || "0.1.0" },
+          serverInfo: { name: "SanctionsGuard", version: env.APP_VERSION || "0.2.0" },
         },
       },
     };
@@ -268,6 +316,7 @@ export async function handleMcpJsonRpc(
   if (toolName === "get_sanctionsguard_info") {
     await store.recordMetric("/mcp:get_sanctionsguard_info", "free");
     const status = index.getSourcesStatus();
+    const ti = threatIntel.getStatus();
     return {
       status: 200,
       body: {
@@ -280,16 +329,20 @@ export async function handleMcpJsonRpc(
               text: JSON.stringify(
                 {
                   service: "SanctionsGuard",
-                  version: env.APP_VERSION || "0.1.0",
+                  version: env.APP_VERSION || "0.2.0",
                   endpoint: origin,
                   brandPortal: "https://digitalfuture.cloud.run",
                   coveredLists: ["OFAC SDN", "UN Consolidated", "EU FSF", "UK FCDO"],
+                  threatIntelSources: ti.sources.map((s) => `${s.name} (${s.count})`),
                   totalEntities: status.totalEntities,
                   totalWallets: status.totalWallets,
+                  threatIntelAddresses: ti.totalAddresses,
                   datasetDigest: status.datasetDigest,
+                  threatIntelDigest: ti.digest,
                   pricingUsd: {
                     screen_sanctions_entity: 0.01,
                     screen_crypto_wallet: 0.01,
+                    assess_wallet_risk: 0.02,
                     screen_sanctions_batch: 0.05,
                   },
                   paymentRails: {
@@ -320,7 +373,18 @@ export async function handleMcpJsonRpc(
       body: {
         jsonrpc: "2.0",
         id,
-        result: { content: [{ type: "text", text: JSON.stringify(index.getSourcesStatus(), null, 2) }] },
+        result: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                { ...index.getSourcesStatus(), threatIntel: threatIntel.getStatus() },
+                null,
+                2
+              ),
+            },
+          ],
+        },
       },
     };
   }
@@ -358,14 +422,23 @@ export async function handleMcpJsonRpc(
     };
   }
 
-  const toolRouteMap: Record<string, { route: string; run: () => unknown }> = {
+  const toolRouteMap: Record<string, { route: string; run: () => unknown | Promise<unknown> }> = {
     screen_sanctions_entity: {
       route: "/v1/screen/entity",
       run: () => index.screenEntity(args as unknown as ScreenEntityInput),
     },
     screen_crypto_wallet: {
       route: "/v1/screen/wallet",
-      run: () => index.screenWallet(args as unknown as ScreenWalletInput),
+      run: () => {
+        const wInput = args as unknown as ScreenWalletInput;
+        const wRes = index.screenWallet(wInput);
+        const tiHits = threatIntel.checkAddress(wInput.address);
+        return tiHits.length > 0 ? { ...wRes, threatIntelHits: tiHits } : wRes;
+      },
+    },
+    assess_wallet_risk: {
+      route: "/v1/screen/wallet/risk",
+      run: () => assessWalletRisk(args as unknown as WalletRiskInput, index, threatIntel, env, fetchFn),
     },
     screen_sanctions_batch: {
       route: "/v1/screen/batch",
@@ -410,7 +483,7 @@ export async function handleMcpJsonRpc(
 
   let output: unknown;
   try {
-    output = target.run();
+    output = await target.run();
   } catch (err) {
     await store.recordMetric(metricKey, "error");
     return {

@@ -1,9 +1,9 @@
 {
   "name": "sanctionsguard-x402",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Zero-dependency live OFAC SDN, UN Consolidated, EU FSF & UK Sanctions entity and crypto-wallet AML screener powered by x402 v2 (Base & Solana USDC), Polar.sh card keys, and Remote MCP (TDQS 4.5+).",
+  "description": "Zero-dependency OFAC/UN/EU/UK sanctions, ScamSniffer phishing/drainer threat intel & Level 1.5 pre-flight crypto wallet AML risk API powered by x402 v2, Polar.sh, and Remote MCP.",
   "scripts": {
     "start": "node dist/server.mjs",
     "test": "node --test tests/run.mjs"

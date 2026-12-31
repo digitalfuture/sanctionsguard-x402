@@ -13,9 +13,9 @@ export function buildAgentCard(origin: string, env: Env) {
   return {
     name: env.APP_NAME || "SanctionsGuard",
     description:
-      "Real-time sanctions & crypto AML screening against official US OFAC SDN, UN Security Council, EU FSF, and UK FCDO lists with SHA-256 compliance receipts. Dual-rail x402 v2 USDC + Polar.sh + Remote MCP.",
+      "Real-time sanctions & crypto AML screening (Level 1.5) against official US OFAC SDN, UN Security Council, EU FSF, UK FCDO, ScamSniffer phishing/drainer intel, and live public RPC pre-flight wallet checks with SHA-256 receipts. Dual-rail x402 v2 USDC + Polar.sh + Remote MCP.",
     url: origin,
-    version: env.APP_VERSION || "0.1.0",
+    version: env.APP_VERSION || "0.2.0",
     provider: { organization: "DigitalFuture", url: "https://digitalfuture.cloud.run" },
     capabilities: { streaming: false, pushNotifications: false },
     skills: [
@@ -26,8 +26,13 @@ export function buildAgentCard(origin: string, env: Env) {
       },
       {
         id: "screen_crypto_wallet",
-        name: "Screen Crypto Wallet Against OFAC/UN",
-        description: "Exact O(1) EVM/BTC/TRX/SOL wallet lookup against sanctioned addresses ($0.01).",
+        name: "Screen Crypto Wallet Against OFAC/UN & ScamSniffer",
+        description: "Exact O(1) EVM/BTC/TRX/SOL wallet lookup against sanctioned & phishing addresses ($0.01).",
+      },
+      {
+        id: "assess_wallet_risk",
+        name: "Assess Pre-Flight Crypto Wallet Risk (Level 1.5)",
+        description: "Composite 0-100 risk score combining sanctions, ScamSniffer, RPC telemetry & Solana 1-hop checks ($0.02).",
       },
       {
         id: "screen_sanctions_batch",
@@ -47,7 +52,7 @@ export function buildX402DiscoveryJson(origin: string, specs: X402RouteSpec[], e
   return {
     x402Version: 2,
     service: env.APP_NAME || "SanctionsGuard",
-    version: env.APP_VERSION || "0.1.0",
+    version: env.APP_VERSION || "0.2.0",
     resources: specs.map((s) => ({
       url: `${origin}${s.path}`,
       method: s.method,
@@ -93,10 +98,10 @@ export function buildOpenApiJson(origin: string, specs: X402RouteSpec[], env: En
   return {
     openapi: "3.1.0",
     info: {
-      title: "SanctionsGuard — OFAC, UN, EU & UK Sanctions & Crypto AML API",
-      version: env.APP_VERSION || "0.1.0",
+      title: "SanctionsGuard — OFAC, UN, EU & UK Sanctions & Level 1.5 Crypto AML API",
+      version: env.APP_VERSION || "0.2.0",
       description:
-        "Zero-dependency real-time sanctions and crypto wallet AML screening against official public-domain government lists (US OFAC SDN, UN Security Council Consolidated, EU FSF, UK FCDO). Supports x402 v2 (Base & Solana USDC), Polar.sh DF_LIVE_ prepaid keys, and Remote MCP.",
+        "Zero-dependency real-time sanctions and Level 1.5 crypto wallet AML screening against official government lists (US OFAC SDN, UN Consolidated, EU FSF, UK FCDO), ScamSniffer phishing/drainer threat intel, and live public RPC telemetry (EOA/contract/EIP-7702/Solana 1-hop). Supports x402 v2 (Base & Solana USDC), Polar.sh DF_LIVE_ prepaid keys, and Remote MCP.",
       contact: {
         name: "DigitalFuture",
         url: "https://digitalfuture.cloud.run",
@@ -112,30 +117,38 @@ export function buildLlmsTxt(origin: string): string {
   return `# SanctionsGuard — OFAC, UN, EU & UK Sanctions & Crypto AML API
 > Zero-dependency real-time compliance screening for AI agents, DeFi workflows, and fintech pipelines.
 
-## Official Public-Domain Sources (Refreshed Every 6 Hours)
+## Official & Open Threat-Intel Sources
 - US Treasury OFAC SDN + ALT CSV (with extracted crypto wallet addresses)
 - UN Security Council Consolidated XML
 - EU Financial Sanctions CSV (FSF)
 - UK FCDO Sanctions List CSV
+- ScamSniffer Phishing & Wallet Drainer Address Blacklist (2,530+ EVM addresses)
+- Live Public RPC Telemetry (ETH, Base, Arbitrum, Optimism, Polygon, Solana 1-hop)
 
 ## Endpoints
 - GET  ${origin}/health — status & live dataset counts
-- GET  ${origin}/v1/sources/status — per-list refresh status & SHA-256 dataset digest
-- POST ${origin}/demo/screen — free single entity/wallet preview
+- GET  ${origin}/v1/sources/status — per-list refresh status & SHA-256 dataset digests
+- POST ${origin}/demo/screen — free single entity, wallet, or wallet_risk preview
 - POST ${origin}/v1/screen/entity — $0.01 USDC (fuzzy Jaro-Winkler + Jaccard match)
-- POST ${origin}/v1/screen/wallet — $0.01 USDC (exact O(1) crypto wallet match)
+- POST ${origin}/v1/screen/wallet — $0.01 USDC (exact O(1) sanctions + ScamSniffer match)
+- POST ${origin}/v1/screen/wallet/risk — $0.02 USDC (Level 1.5 pre-flight AML risk, RPC telemetry & Solana 1-hop)
 - POST ${origin}/v1/screen/batch — $0.05 USDC (up to 50 mixed entities & wallets)
 - POST ${origin}/v1/keys/claim — free Base USDC (>= $0.10) prepaid sg_live_ key claim
 - GET  ${origin}/v1/keys/balance — free balance check (sg_live_ or DF_LIVE_)
-- POST ${origin}/mcp — Remote Streamable HTTP MCP (7 TDQS 4.5+ verb_noun tools)
+- POST ${origin}/mcp — Remote Streamable HTTP MCP (8 TDQS 4.5+ verb_noun tools)
 
 ## Card Checkout (No Crypto Wallet Required)
 ${POLAR_CHECKOUT_URL}
 `;
 }
 
-export function renderLandingHtml(origin: string, env: Env, stats: { totalEntities: number; totalWallets: number; datasetDigest: string }): string {
-  const version = env.APP_VERSION || "0.1.0";
+export function renderLandingHtml(
+  origin: string,
+  env: Env,
+  stats: { totalEntities: number; totalWallets: number; threatIntelCount?: number; datasetDigest: string }
+): string {
+  const version = env.APP_VERSION || "0.2.0";
+  const threatIntelCount = stats.threatIntelCount ?? 0;
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -185,8 +198,8 @@ export function renderLandingHtml(origin: string, env: Env, stats: { totalEntiti
     <div class="grid">
       <div class="stat"><div class="val">${stats.totalEntities.toLocaleString()}</div><div class="lbl">Indexed Entities &amp; Aliases</div></div>
       <div class="stat"><div class="val">${stats.totalWallets.toLocaleString()}</div><div class="lbl">Sanctioned Crypto Wallets</div></div>
-      <div class="stat"><div class="val">4 Lists</div><div class="lbl">OFAC · UN · EU · UK (6h refresh)</div></div>
-      <div class="stat"><div class="val">$0.01</div><div class="lbl">Per Screen (x402 / Polar Key)</div></div>
+      <div class="stat"><div class="val">${threatIntelCount.toLocaleString()}</div><div class="lbl">ScamSniffer Phishing/Drainers</div></div>
+      <div class="stat"><div class="val">$0.01–$0.02</div><div class="lbl">Per Screen / Level 1.5 Risk</div></div>
     </div>
 
     <div class="card">
@@ -194,12 +207,13 @@ export function renderLandingHtml(origin: string, env: Env, stats: { totalEntiti
       <div class="demo-row">
         <select id="mode">
           <option value="entity">Entity / Person Name</option>
-          <option value="wallet">Crypto Wallet Address</option>
+          <option value="wallet">Crypto Wallet (O(1) Lookup)</option>
+          <option value="wallet_risk">Pre-Flight Wallet Risk (Level 1.5)</option>
         </select>
         <input id="query" type="text" value="Lazarus Group" placeholder="Name or 0x... / BTC / TRX / SOL address" />
         <button class="btn" id="runBtn">Screen Now</button>
       </div>
-      <pre id="out">Click "Screen Now" to test live fuzzy entity matching or exact O(1) wallet screening.</pre>
+      <pre id="out">Click "Screen Now" to test live fuzzy entity matching, exact wallet screening, or Level 1.5 pre-flight AML risk scoring.</pre>
     </div>
 
     <div class="card">
@@ -207,10 +221,11 @@ export function renderLandingHtml(origin: string, env: Env, stats: { totalEntiti
       <table>
         <thead><tr><th>HTTP Route</th><th>MCP Tool (verb_noun)</th><th>Price</th><th>Description</th></tr></thead>
         <tbody>
-          <tr><td><code>POST /demo/screen</code></td><td>—</td><td><strong>Free</strong></td><td>Single entity or wallet preview</td></tr>
-          <tr><td><code>GET /v1/sources/status</code></td><td><code>get_sanctions_sources</code></td><td><strong>Free</strong></td><td>Live list counts, timestamps &amp; SHA-256 digest</td></tr>
+          <tr><td><code>POST /demo/screen</code></td><td>—</td><td><strong>Free</strong></td><td>Single entity, wallet, or Level 1.5 wallet risk preview</td></tr>
+          <tr><td><code>GET /v1/sources/status</code></td><td><code>get_sanctions_sources</code></td><td><strong>Free</strong></td><td>Live list counts, threat intel &amp; SHA-256 digests</td></tr>
           <tr><td><code>POST /v1/screen/entity</code></td><td><code>screen_sanctions_entity</code></td><td><strong>$0.01</strong></td><td>Fuzzy Jaro-Winkler + Jaccard match across OFAC/UN/EU/UK</td></tr>
-          <tr><td><code>POST /v1/screen/wallet</code></td><td><code>screen_crypto_wallet</code></td><td><strong>$0.01</strong></td><td>Exact O(1) lookup across sanctioned crypto addresses</td></tr>
+          <tr><td><code>POST /v1/screen/wallet</code></td><td><code>screen_crypto_wallet</code></td><td><strong>$0.01</strong></td><td>Exact O(1) lookup across sanctioned &amp; ScamSniffer addresses</td></tr>
+          <tr><td><code>POST /v1/screen/wallet/risk</code></td><td><code>assess_wallet_risk</code></td><td><strong>$0.02</strong></td><td>Level 1.5 risk: sanctions + ScamSniffer + RPC + Solana 1-hop</td></tr>
           <tr><td><code>POST /v1/screen/batch</code></td><td><code>screen_sanctions_batch</code></td><td><strong>$0.05</strong></td><td>Batch screen up to 50 mixed entities &amp; wallets</td></tr>
           <tr><td><code>POST /v1/keys/claim</code></td><td><code>claim_usdc_api_key</code></td><td><strong>Free</strong></td><td>Claim prepaid <code>sg_live_</code> key from Base USDC transfer</td></tr>
         </tbody>
@@ -256,7 +271,7 @@ export function renderLandingHtml(origin: string, env: Env, stats: { totalEntiti
       }
     });
     document.getElementById('mode').addEventListener('change', (e) => {
-      document.getElementById('query').value = e.target.value === 'wallet'
+      document.getElementById('query').value = (e.target.value === 'wallet' || e.target.value === 'wallet_risk')
         ? '0x098B716B8Aaf21512996dC57EB0615e2383E2f96'
         : 'Lazarus Group';
     });
