@@ -18,6 +18,8 @@ Every screening response includes a deterministic SHA-256 `datasetDigest`, `rece
 - **Dual-Rail `x402 v2` USDC (Pay-Per-Call, Zero API Key):**
   - Base Mainnet (`eip155:8453`): `0x09E9519dC2b8492E5A272945e15d70199B8aF6B4`
   - Solana Mainnet (`solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp`): `5Krb4iAfhSUapx3Bq6P21WDRLGgCkpGPfHMexaM1kqKy`
+- **Offline Standalone Skill (`$7` on Agensi.io):** [Offline OFAC & UN Sanctions & Crypto-Wallet AML Screener](https://www.agensi.io/skills/offline-ofac-un-sanctions-crypto-wallet-aml-screener)
+- **Document & Compliance Pro Pack (`$12`, save 37% — DocParse + DocForge + SanctionsGuard):** [Agensi.io Bundle](https://www.agensi.io/bundles/document-compliance-pro-pack-pdf-docx-xlsx-sanctions-aml)
 - **All 7 Pro Offline Agent Skills (`$24`, save 44%):** [Agensi.io Suite](https://www.agensi.io/bundles/complete-digitalfuture-ai-agent-suite-7-pro-skills)
 - **30-Second Quickstart (Claude Code, Cursor, LangGraph, OpenAI Agents):** https://github.com/digitalfuture/mcp-x402-quickstart
 
