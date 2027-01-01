@@ -2989,6 +2989,11 @@ function createSanctionsGuardServer(deps = {}) {
       sendJson(res, 200, { version: 1, resources: Object.values(ROUTE_SPECS).map((r) => `${origin}${r.path}`) });
       return;
     }
+    if (method === "GET" && pathname === "/.well-known/paidbybots-claim.txt") {
+      res.writeHead(200, { ...CORS_HEADERS, "Content-Type": "text/plain; charset=utf-8" });
+      res.end("paidbybots-claim: 7311743dac779c289d32f330af148e07ba01484a20aeada2b35c77bb6bac27c9\n");
+      return;
+    }
     if (method === "GET" && (pathname === "/.well-known/glama.json" || pathname === "/mcp/.well-known/glama.json")) {
       sendJson(res, 200, {
         $schema: "https://glama.ai/mcp/schemas/connector.json",

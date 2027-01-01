@@ -1,0 +1,11 @@
+{
+  "actorOutputSchemaVersion": 1,
+  "title": "SanctionsGuard Screening Result",
+  "properties": {
+    "result": {
+      "type": "string",
+      "title": "Screening Result JSON",
+      "template": "{{links.apiDefaultKeyValueStoreUrl}}/records/OUTPUT"
+    }
+  }
+}

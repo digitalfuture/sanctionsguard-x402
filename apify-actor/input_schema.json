@@ -1,0 +1,57 @@
+{
+  "title": "SanctionsGuard — OFAC, UN, EU & UK Sanctions & Level 1.5 Crypto AML Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "action": {
+      "title": "Action",
+      "type": "string",
+      "description": "Screening mode: entity (fuzzy name search), wallet (O(1) sanctions + ScamSniffer), wallet_risk (Level 1.5 pre-flight risk + RPC + Solana 1-hop), or batch (up to 50 mixed items).",
+      "enum": ["entity", "wallet", "wallet_risk", "batch"],
+      "default": "wallet_risk",
+      "editor": "select"
+    },
+    "name": {
+      "title": "Entity or Person Name (for entity)",
+      "type": "string",
+      "description": "Individual, company, vessel, aircraft, or alias to screen against OFAC SDN, UN, EU & UK lists.",
+      "editor": "textfield",
+      "prefill": "Lazarus Group"
+    },
+    "address": {
+      "title": "Crypto Wallet Address (for wallet / wallet_risk)",
+      "type": "string",
+      "description": "EVM (0x...), Solana, Bitcoin, Tron, or Litecoin address (>= 20 chars).",
+      "editor": "textfield",
+      "prefill": "0x252a8bd2319d8a555b872990601221b3a2053bce"
+    },
+    "chain": {
+      "title": "Chain Hint (Optional)",
+      "type": "string",
+      "description": "Optional chain hint (ETH, BASE, ARB, OPT, POLYGON, SOL, BTC, TRX).",
+      "editor": "textfield"
+    },
+    "includeOnchain": {
+      "title": "Include Live Public RPC Telemetry",
+      "type": "boolean",
+      "description": "For wallet_risk: fetch nonce, balance, contract/EIP-7702 code, and Solana 1-hop counterparties.",
+      "default": true
+    },
+    "threshold": {
+      "title": "Fuzzy Match Threshold (for entity)",
+      "type": "number",
+      "description": "Similarity threshold between 0.50 and 1.00 (default 0.80).",
+      "default": 0.8
+    },
+    "items": {
+      "title": "Batch Items (for batch, max 50)",
+      "type": "array",
+      "description": "Array of { type: 'entity' | 'wallet', query: string } objects.",
+      "editor": "json",
+      "default": [
+        { "type": "entity", "query": "Lazarus Group" },
+        { "type": "wallet", "query": "0x252a8bd2319d8a555b872990601221b3a2053bce" }
+      ]
+    }
+  }
+}

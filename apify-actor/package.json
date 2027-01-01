@@ -1,0 +1,12 @@
+{
+  "name": "sanctionsguard-ofac-aml-actor",
+  "version": "0.2.0",
+  "type": "module",
+  "description": "OFAC SDN (18,544), UN, EU & UK sanctions screening, ScamSniffer phishing/drainer blacklist (2,530) & Level 1.5 pre-flight crypto-wallet AML risk check.",
+  "dependencies": {
+    "apify": "^3.2.0"
+  },
+  "scripts": {
+    "start": "node main.mjs"
+  }
+}

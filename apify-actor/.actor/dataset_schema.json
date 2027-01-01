@@ -1,0 +1,16 @@
+{
+  "actorDatasetSchemaVersion": 1,
+  "fields": {
+    "type": "object",
+    "properties": {
+      "action": { "type": "string", "title": "Action", "description": "Screening mode executed (entity, wallet, wallet_risk, batch)." },
+      "verdict": { "type": "string", "title": "Verdict", "description": "MATCH/POSSIBLE_MATCH/CLEAR or BLOCK/REVIEW/CAUTION/ALLOW." },
+      "riskLevel": { "type": "string", "title": "Risk Level", "description": "critical, high, medium, or low." },
+      "riskScore": { "type": "number", "title": "Risk Score", "description": "Composite risk score 0-100." },
+      "recommendation": { "type": "string", "title": "Recommendation", "description": "Actionable pre-flight compliance guidance." },
+      "signals": { "type": "array", "title": "Risk Signals", "description": "Triggered sanctions, phishing, EIP-7702, burner, or 1-hop signals." },
+      "receipt": { "type": "object", "title": "Audit Receipt", "description": "SHA-256 receipt with datasetDigest, threatIntelDigest, and timestamp." },
+      "liveApi": { "type": "object", "title": "Live Edge API", "description": "Direct sub-50ms Remote MCP / x402 / Polar.sh card access." }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "actorSpecification": 1,
+  "name": "sanctionsguard-ofac-aml",
+  "title": "SanctionsGuard — OFAC, UN, EU & UK Sanctions & Crypto AML",
+  "description": "Screen individuals, companies, and crypto wallets against OFAC SDN (18,544), UN (281), EU/UK lists, ScamSniffer phishing/drainers (2,530), and live EVM/EIP-7702 & Solana 1-hop RPC telemetry.",
+  "version": "0.2",
+  "dockerfile": "../Dockerfile",
+  "input": "../input_schema.json",
+  "output": "./output_schema.json",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  }
+}
