@@ -1,8 +1,8 @@
-// tests/sanctionsguard.test.ts
+// sanctionsguard/tests/sanctionsguard.test.ts
 import test from "node:test";
 import assert from "node:assert/strict";
 
-// src/engine/parsers.ts
+// sanctionsguard/src/engine/parsers.ts
 var OFFICIAL_FEED_URLS = {
   OFAC_SDN: "https://sanctionslistservice.ofac.treas.gov/api/publicationpreview/exports/sdn.csv",
   OFAC_ALT: "https://sanctionslistservice.ofac.treas.gov/api/publicationpreview/exports/alt.csv",
@@ -50,8 +50,9 @@ function extractCryptoWalletsFromRemarks(remarks) {
   }
   return found;
 }
-function parseCsvRows(text, delimiter = ",", maxRows = 12e4) {
-  const rows = [];
+function forEachCsvRow(text, delimiter = ",", maxRows = 12e4, onRow = () => {
+}) {
+  let emitted = 0;
   let row = [];
   let field = "";
   let inQuotes = false;
@@ -81,8 +82,9 @@ function parseCsvRows(text, delimiter = ",", maxRows = 12e4) {
       row.push(field);
       field = "";
       if (row.length > 1 || row.length === 1 && row[0].trim() !== "") {
-        rows.push(row);
-        if (rows.length >= maxRows) return rows;
+        onRow(row);
+        emitted += 1;
+        if (emitted >= maxRows) return emitted;
       }
       row = [];
     } else {
@@ -92,10 +94,11 @@ function parseCsvRows(text, delimiter = ",", maxRows = 12e4) {
   if (field.length > 0 || row.length > 0) {
     row.push(field);
     if (row.length > 1 || row.length === 1 && row[0].trim() !== "") {
-      rows.push(row);
+      onRow(row);
+      emitted += 1;
     }
   }
-  return rows;
+  return emitted;
 }
 function cleanOfacVal(val) {
   const t = String(val || "").trim();
@@ -111,13 +114,12 @@ function mapEntityType(raw) {
   return "unknown";
 }
 function parseOfacCsv(sdnCsv, altCsv = "") {
-  const rows = parseCsvRows(sdnCsv, ",", 1e5);
   const byEnt = /* @__PURE__ */ new Map();
-  for (const r of rows) {
-    if (r.length < 4) continue;
+  forEachCsvRow(sdnCsv, ",", 1e5, (r) => {
+    if (r.length < 4) return;
     const entNum = cleanOfacVal(r[0]);
     const name = cleanOfacVal(r[1]);
-    if (!entNum || !name) continue;
+    if (!entNum || !name) return;
     const rawType = cleanOfacVal(r[2]);
     const programRaw = cleanOfacVal(r[3]);
     const remarks = cleanOfacVal(r[11]);
@@ -134,19 +136,18 @@ function parseOfacCsv(sdnCsv, altCsv = "") {
       ...remarks ? { remarks: remarks.slice(0, 600) } : {},
       wallets
     });
-  }
+  });
   if (altCsv) {
-    const altRows = parseCsvRows(altCsv, ",", 15e4);
-    for (const r of altRows) {
-      if (r.length < 4) continue;
+    forEachCsvRow(altCsv, ",", 15e4, (r) => {
+      if (r.length < 4) return;
       const entNum = cleanOfacVal(r[0]);
       const altName = cleanOfacVal(r[3]);
-      if (!entNum || !altName) continue;
+      if (!entNum || !altName) return;
       const ent = byEnt.get(entNum);
       if (ent && ent.aliases.length < 25 && altName !== ent.primaryName && !ent.aliases.includes(altName)) {
         ent.aliases.push(altName);
       }
-    }
+    });
   }
   return Array.from(byEnt.values());
 }
@@ -211,37 +212,61 @@ function parseUnXml(xml) {
   return entities;
 }
 function parseEuCsv(csvText, maxEntities = MAX_EU_ENTITIES) {
-  const rows = parseCsvRows(csvText, ";", 25e4);
-  if (rows.length < 2) return [];
-  const header = rows[0].map((h) => h.trim().toLowerCase());
-  const col = (name) => header.findIndex((h) => h === name.toLowerCase());
-  const idIdx = col("entity_logicalid");
-  const typeIdx = col("entity_subjecttype");
-  const progIdx = col("entity_regulation_programme");
-  const wholeNameIdx = col("namealias_wholename");
-  const firstNameIdx = col("namealias_firstname");
-  const lastNameIdx = col("namealias_lastname");
-  const remarkIdx = col("entity_remark");
-  if (idIdx < 0) return [];
+  let headerParsed = false;
+  let idIdx = -1;
+  let refIdx = -1;
+  let typeIdx = -1;
+  let progIdx = -1;
+  let wholeNameIdx = -1;
+  let firstNameIdx = -1;
+  let middleNameIdx = -1;
+  let lastNameIdx = -1;
+  let remarkIdx = -1;
   const byId = /* @__PURE__ */ new Map();
-  for (let i = 1; i < rows.length; i++) {
-    const r = rows[i];
+  forEachCsvRow(csvText, ";", 5e5, (r) => {
+    if (!headerParsed) {
+      headerParsed = true;
+      const header = r.map((h) => h.trim().toLowerCase());
+      const col = (...names) => {
+        for (const name2 of names) {
+          const idx = header.findIndex((h) => h === name2.toLowerCase());
+          if (idx >= 0) return idx;
+        }
+        return -1;
+      };
+      idIdx = col("entity_logical_id", "entity_logicalid");
+      refIdx = col("eu_ref_num");
+      typeIdx = col("subject_type", "entity_subjecttype");
+      progIdx = col("programme", "entity_regulation_programme");
+      wholeNameIdx = col("naal_wholename", "namealias_wholename");
+      firstNameIdx = col("naal_firstname", "namealias_firstname");
+      middleNameIdx = col("naal_middlename", "namealias_middlename");
+      lastNameIdx = col("naal_lastname", "namealias_lastname");
+      remarkIdx = col("entity_remark");
+      return;
+    }
+    if (idIdx < 0) return;
     const id = String(r[idIdx] || "").trim();
-    if (!id) continue;
+    if (!id) return;
+    const refId = refIdx >= 0 ? String(r[refIdx] || "").trim() : "";
     let name = wholeNameIdx >= 0 ? String(r[wholeNameIdx] || "").trim() : "";
-    if (!name && (firstNameIdx >= 0 || lastNameIdx >= 0)) {
-      name = [r[firstNameIdx] || "", r[lastNameIdx] || ""].map((x) => x.trim()).filter(Boolean).join(" ");
+    if (!name && (firstNameIdx >= 0 || middleNameIdx >= 0 || lastNameIdx >= 0)) {
+      name = [
+        firstNameIdx >= 0 ? r[firstNameIdx] || "" : "",
+        middleNameIdx >= 0 ? r[middleNameIdx] || "" : "",
+        lastNameIdx >= 0 ? r[lastNameIdx] || "" : ""
+      ].map((x) => x.trim()).filter(Boolean).join(" ");
     }
     const prog = progIdx >= 0 ? String(r[progIdx] || "").trim() : "";
     const remark = remarkIdx >= 0 ? String(r[remarkIdx] || "").trim() : "";
     let ent = byId.get(id);
     if (!ent) {
-      if (byId.size >= maxEntities) continue;
-      if (!name) continue;
+      if (byId.size >= maxEntities) return;
+      if (!name) return;
       ent = {
         id: `EU:${id}`,
         list: "EU",
-        referenceId: id,
+        referenceId: refId || id,
         primaryName: name,
         aliases: [],
         entityType: typeIdx >= 0 ? mapEntityType(r[typeIdx] || "") : "unknown",
@@ -258,40 +283,47 @@ function parseEuCsv(csvText, maxEntities = MAX_EU_ENTITIES) {
         ent.programs.push(prog);
       }
     }
-  }
+  });
   return Array.from(byId.values());
 }
 function parseUkCsv(csvText, maxEntities = MAX_UK_ENTITIES) {
-  const rows = parseCsvRows(csvText, ",", 25e4);
-  if (rows.length < 2) return [];
-  let headerRowIdx = 0;
-  for (let i = 0; i < Math.min(5, rows.length); i++) {
-    if (rows[i].some((c) => c.trim().toLowerCase() === "unique id")) {
-      headerRowIdx = i;
-      break;
-    }
-  }
-  const header = rows[headerRowIdx].map((h) => h.trim().toLowerCase());
-  const col = (name) => header.findIndex((h) => h === name.toLowerCase());
-  const idIdx = col("unique id");
-  if (idIdx < 0) return [];
-  const nameIdxs = ["name 6", "name 1", "name 2", "name 3", "name 4", "name 5"].map((n) => col(n)).filter((i) => i >= 0);
-  const typeIdx = col("group type") >= 0 ? col("group type") : col("entity type");
-  const regimeIdx = col("regime name");
-  const otherInfoIdx = col("other information");
+  let rowIndex = -1;
+  let headerReady = false;
+  let idIdx = -1;
+  let nameIdxs = [];
+  let nameTypeIdx = -1;
+  let typeIdx = -1;
+  let regimeIdx = -1;
+  let otherInfoIdx = -1;
   const byId = /* @__PURE__ */ new Map();
-  for (let i = headerRowIdx + 1; i < rows.length; i++) {
-    const r = rows[i];
+  forEachCsvRow(csvText, ",", 5e5, (r) => {
+    rowIndex += 1;
+    if (!headerReady) {
+      if (rowIndex < 5 && r.some((c) => c.trim().toLowerCase() === "unique id")) {
+        const header = r.map((h) => h.trim().toLowerCase());
+        const col = (name2) => header.findIndex((h) => h === name2.toLowerCase());
+        idIdx = col("unique id");
+        nameIdxs = ["name 6", "name 1", "name 2", "name 3", "name 4", "name 5"].map((n) => col(n)).filter((i) => i >= 0);
+        nameTypeIdx = col("name type");
+        typeIdx = col("designation type") >= 0 ? col("designation type") : col("group type") >= 0 ? col("group type") : col("entity type");
+        regimeIdx = col("regime name");
+        otherInfoIdx = col("other information");
+        headerReady = true;
+      }
+      return;
+    }
+    if (idIdx < 0) return;
     const id = String(r[idIdx] || "").trim();
-    if (!id) continue;
+    if (!id) return;
     const nameParts = nameIdxs.map((idx) => String(r[idx] || "").trim()).filter(Boolean);
     const name = nameParts.join(" ").trim();
+    const isPrimary = nameTypeIdx >= 0 && String(r[nameTypeIdx] || "").trim().toLowerCase() === "primary name";
     const regime = regimeIdx >= 0 ? String(r[regimeIdx] || "").trim() : "";
     const other = otherInfoIdx >= 0 ? String(r[otherInfoIdx] || "").trim() : "";
     let ent = byId.get(id);
     if (!ent) {
-      if (byId.size >= maxEntities) continue;
-      if (!name) continue;
+      if (byId.size >= maxEntities) return;
+      if (!name) return;
       ent = {
         id: `UK:${id}`,
         list: "UK",
@@ -305,25 +337,34 @@ function parseUkCsv(csvText, maxEntities = MAX_UK_ENTITIES) {
       };
       byId.set(id, ent);
     } else {
-      if (name && name !== ent.primaryName && !ent.aliases.includes(name) && ent.aliases.length < 20) {
-        ent.aliases.push(name);
+      if (name && name !== ent.primaryName) {
+        if (isPrimary) {
+          const prevPrimary = ent.primaryName;
+          ent.primaryName = name;
+          ent.aliases = ent.aliases.filter((a) => a !== name);
+          if (prevPrimary && !ent.aliases.includes(prevPrimary) && ent.aliases.length < 20) {
+            ent.aliases.unshift(prevPrimary);
+          }
+        } else if (!ent.aliases.includes(name) && ent.aliases.length < 20) {
+          ent.aliases.push(name);
+        }
       }
       if (regime && !ent.programs.includes(regime) && ent.programs.length < 8) {
         ent.programs.push(regime);
       }
     }
-  }
+  });
   return Array.from(byId.values());
 }
 
-// src/engine/matcher.ts
+// sanctionsguard/src/engine/matcher.ts
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-// src/engine/seed.ts
+// sanctionsguard/src/engine/seed.ts
 var SEED_ENTITIES = [
   {
     id: "OFAC:36052",
@@ -465,7 +506,7 @@ var SEED_ENTITIES = [
   }
 ];
 
-// src/engine/matcher.ts
+// sanctionsguard/src/engine/matcher.ts
 var ALL_LISTS = ["OFAC", "UN", "EU", "UK"];
 var STOPWORDS = /* @__PURE__ */ new Set(["THE", "OF", "AND", "CO", "LTD", "LLC", "INC", "CORP", "SA", "OU", "GMBH", "AG", "PLC"]);
 function normalizeName(input) {
@@ -538,6 +579,8 @@ var SanctionsIndex = class {
   datasetDigest = "";
   statuses = /* @__PURE__ */ new Map();
   refreshPromise = null;
+  lastRefreshAttemptMs = 0;
+  lastRefreshErrorMs = 0;
   constructor(opts = {}) {
     if (opts.loadBundledSnapshot && this.tryLoadSnapshot()) {
       return;
@@ -708,60 +751,76 @@ var SanctionsIndex = class {
       listsChecked
     };
   }
-  async refreshLiveSources(fetchFn = fetch, timeoutMs = 6e4) {
+  isStale(ttlMs = 6 * 60 * 60 * 1e3, nowMs = Date.now()) {
+    for (const l of ALL_LISTS) {
+      const st = this.statuses.get(l);
+      if (!st || st.entityCount === 0 || st.lastStatus === "seed" || !st.lastUpdatedAt) return true;
+      const parsed = Date.parse(st.lastUpdatedAt);
+      if (!Number.isFinite(parsed) || nowMs - parsed >= ttlMs) return true;
+    }
+    return false;
+  }
+  maybeRefreshInBackground(fetchFn = fetch, opts = {}) {
+    const ttlMs = opts.ttlMs ?? 6 * 60 * 60 * 1e3;
+    const errorCooldownMs = opts.errorCooldownMs ?? 30 * 60 * 1e3;
+    const nowMs = opts.nowMs ?? Date.now();
+    if (this.refreshPromise) return false;
+    if (!this.isStale(ttlMs, nowMs)) return false;
+    if (this.lastRefreshAttemptMs > 0 && nowMs - this.lastRefreshAttemptMs < errorCooldownMs) {
+      return false;
+    }
+    void this.refreshLiveSources(fetchFn);
+    return true;
+  }
+  async refreshLiveSources(fetchFn = fetch, timeoutMs = 9e4) {
     if (this.refreshPromise) return this.refreshPromise;
+    this.lastRefreshAttemptMs = Date.now();
     this.refreshPromise = (async () => {
       const fetchText = async (url) => {
-        const res = await fetchFn(url, { signal: AbortSignal.timeout(timeoutMs) });
+        const res = await fetchFn(url, {
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: { "User-Agent": "SanctionsGuard/0.2.1 (+https://sanctionsguard.cloud.run)" }
+        });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.text();
       };
-      const tasks = [
-        (async () => {
-          try {
-            const [sdn, alt] = await Promise.all([
-              fetchText(OFFICIAL_FEED_URLS.OFAC_SDN),
-              fetchText(OFFICIAL_FEED_URLS.OFAC_ALT).catch(() => "")
-            ]);
-            const parsed = parseOfacCsv(sdn, alt);
-            if (parsed.length < 100) throw new Error(`Unexpected OFAC count: ${parsed.length}`);
-            this.replaceList("OFAC", parsed, "ok");
-          } catch (err) {
-            this.replaceList("OFAC", [], "error", err instanceof Error ? err.message : "ofac_error");
-          }
-        })(),
-        (async () => {
-          try {
-            const xml = await fetchText(OFFICIAL_FEED_URLS.UN_CONSOLIDATED);
-            const parsed = parseUnXml(xml);
-            if (parsed.length < 50) throw new Error(`Unexpected UN count: ${parsed.length}`);
-            this.replaceList("UN", parsed, "ok");
-          } catch (err) {
-            this.replaceList("UN", [], "error", err instanceof Error ? err.message : "un_error");
-          }
-        })(),
-        (async () => {
-          try {
-            const csv = await fetchText(OFFICIAL_FEED_URLS.EU_FSF_CSV);
-            const parsed = parseEuCsv(csv);
-            if (parsed.length < 50) throw new Error(`Unexpected EU count: ${parsed.length}`);
-            this.replaceList("EU", parsed, "ok");
-          } catch (err) {
-            this.replaceList("EU", [], "error", err instanceof Error ? err.message : "eu_error");
-          }
-        })(),
-        (async () => {
-          try {
-            const csv = await fetchText(OFFICIAL_FEED_URLS.UK_FCDO_CSV);
-            const parsed = parseUkCsv(csv);
-            if (parsed.length < 50) throw new Error(`Unexpected UK count: ${parsed.length}`);
-            this.replaceList("UK", parsed, "ok");
-          } catch (err) {
-            this.replaceList("UK", [], "error", err instanceof Error ? err.message : "uk_error");
-          }
-        })()
-      ];
-      await Promise.allSettled(tasks);
+      try {
+        const sdn = await fetchText(OFFICIAL_FEED_URLS.OFAC_SDN);
+        const alt = await fetchText(OFFICIAL_FEED_URLS.OFAC_ALT).catch(() => "");
+        const parsed = parseOfacCsv(sdn, alt);
+        if (parsed.length < 100) throw new Error(`Unexpected OFAC count: ${parsed.length}`);
+        this.replaceList("OFAC", parsed, "ok");
+      } catch (err) {
+        this.lastRefreshErrorMs = Date.now();
+        this.replaceList("OFAC", [], "error", err instanceof Error ? err.message : "ofac_error");
+      }
+      try {
+        const xml = await fetchText(OFFICIAL_FEED_URLS.UN_CONSOLIDATED);
+        const parsed = parseUnXml(xml);
+        if (parsed.length < 50) throw new Error(`Unexpected UN count: ${parsed.length}`);
+        this.replaceList("UN", parsed, "ok");
+      } catch (err) {
+        this.lastRefreshErrorMs = Date.now();
+        this.replaceList("UN", [], "error", err instanceof Error ? err.message : "un_error");
+      }
+      try {
+        const csv = await fetchText(OFFICIAL_FEED_URLS.EU_FSF_CSV);
+        const parsed = parseEuCsv(csv);
+        if (parsed.length < 50) throw new Error(`Unexpected EU count: ${parsed.length}`);
+        this.replaceList("EU", parsed, "ok");
+      } catch (err) {
+        this.lastRefreshErrorMs = Date.now();
+        this.replaceList("EU", [], "error", err instanceof Error ? err.message : "eu_error");
+      }
+      try {
+        const csv = await fetchText(OFFICIAL_FEED_URLS.UK_FCDO_CSV);
+        const parsed = parseUkCsv(csv);
+        if (parsed.length < 50) throw new Error(`Unexpected UK count: ${parsed.length}`);
+        this.replaceList("UK", parsed, "ok");
+      } catch (err) {
+        this.lastRefreshErrorMs = Date.now();
+        this.replaceList("UK", [], "error", err instanceof Error ? err.message : "uk_error");
+      }
     })().finally(() => {
       this.refreshPromise = null;
     });
@@ -900,7 +959,7 @@ var SanctionsIndex = class {
   }
 };
 
-// src/engine/threat-intel.ts
+// sanctionsguard/src/engine/threat-intel.ts
 import { createHash as createHash2 } from "node:crypto";
 import fs2 from "node:fs";
 import path2 from "node:path";
@@ -920,6 +979,8 @@ var ThreatIntelIndex = class {
   lastUpdatedAt = null;
   lastStatus = "seed";
   sources = [];
+  refreshPromise = null;
+  lastRefreshAttemptMs = 0;
   constructor(opts = {}) {
     if (opts.loadBundledSnapshot && this.tryLoadSnapshot()) {
       return;
@@ -978,18 +1039,42 @@ var ThreatIntelIndex = class {
       }
     ];
   }
-  async refreshLive(fetchFn = fetch, timeoutMs = 2e4) {
-    try {
-      const res = await fetchFn(SCAMSNIFFER_ADDRESS_URL, { signal: AbortSignal.timeout(timeoutMs) });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const raw = await res.json();
-      if (!Array.isArray(raw)) throw new Error("Invalid ScamSniffer JSON");
-      const valid = raw.map((x) => String(x || "").trim().toLowerCase()).filter((x) => /^0x[0-9a-f]{40}$/.test(x));
-      if (valid.length < 500) throw new Error(`Unexpected ScamSniffer count: ${valid.length}`);
-      this.setAddresses(valid, "ok", (/* @__PURE__ */ new Date()).toISOString());
-    } catch {
-      this.lastStatus = "error";
+  isStale(ttlMs = 6 * 60 * 60 * 1e3, nowMs = Date.now()) {
+    if (this.map.size < 100 || this.lastStatus === "seed" || !this.lastUpdatedAt) return true;
+    const parsed = Date.parse(this.lastUpdatedAt);
+    return !Number.isFinite(parsed) || nowMs - parsed >= ttlMs;
+  }
+  maybeRefreshInBackground(fetchFn = fetch, opts = {}) {
+    const ttlMs = opts.ttlMs ?? 6 * 60 * 60 * 1e3;
+    const errorCooldownMs = opts.errorCooldownMs ?? 30 * 60 * 1e3;
+    const nowMs = opts.nowMs ?? Date.now();
+    if (this.refreshPromise) return false;
+    if (!this.isStale(ttlMs, nowMs)) return false;
+    if (this.lastRefreshAttemptMs > 0 && nowMs - this.lastRefreshAttemptMs < errorCooldownMs) {
+      return false;
     }
+    void this.refreshLive(fetchFn);
+    return true;
+  }
+  async refreshLive(fetchFn = fetch, timeoutMs = 2e4) {
+    if (this.refreshPromise) return this.refreshPromise;
+    this.lastRefreshAttemptMs = Date.now();
+    this.refreshPromise = (async () => {
+      try {
+        const res = await fetchFn(SCAMSNIFFER_ADDRESS_URL, { signal: AbortSignal.timeout(timeoutMs) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const raw = await res.json();
+        if (!Array.isArray(raw)) throw new Error("Invalid ScamSniffer JSON");
+        const valid = raw.map((x) => String(x || "").trim().toLowerCase()).filter((x) => /^0x[0-9a-f]{40}$/.test(x));
+        if (valid.length < 500) throw new Error(`Unexpected ScamSniffer count: ${valid.length}`);
+        this.setAddresses(valid, "ok", (/* @__PURE__ */ new Date()).toISOString());
+      } catch {
+        this.lastStatus = "error";
+      }
+    })().finally(() => {
+      this.refreshPromise = null;
+    });
+    return this.refreshPromise;
   }
   checkAddress(rawAddress) {
     const addr = String(rawAddress || "").trim();
@@ -1009,7 +1094,7 @@ var ThreatIntelIndex = class {
   }
 };
 
-// src/engine/onchain.ts
+// sanctionsguard/src/engine/onchain.ts
 var DEFAULT_EVM_RPCS = {
   ETH: { urls: ["https://eth.drpc.org", "https://ethereum-rpc.publicnode.com"], symbol: "ETH" },
   BASE: { urls: ["https://mainnet.base.org", "https://base.drpc.org"], symbol: "ETH" },
@@ -1405,13 +1490,13 @@ async function assessWalletRisk(input, sanctionsIndex, threatIntelIndex, env, fe
   };
 }
 
-// src/server.ts
+// sanctionsguard/src/server.ts
 import http from "node:http";
 import fs3 from "node:fs";
 import path3 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 
-// src/storage/memory.ts
+// sanctionsguard/src/storage/memory.ts
 var MemorySanctionsStore = class {
   keys = /* @__PURE__ */ new Map();
   claims = /* @__PURE__ */ new Map();
@@ -1492,10 +1577,10 @@ var MemorySanctionsStore = class {
   }
 };
 
-// src/keys/usdc-keys.ts
+// sanctionsguard/src/keys/usdc-keys.ts
 import { createHash as createHash3, randomBytes as randomBytes2 } from "node:crypto";
 
-// src/keys/polar-keys.ts
+// sanctionsguard/src/keys/polar-keys.ts
 var POLAR_ORG_ID = "7b94deb2-f8f5-4248-a1f7-4692422053f1";
 var POLAR_CHECKOUT_URL = "https://buy.polar.sh/polar_cl_FJa66QZyMpP1QpVxGxYcrYiz4Qd4GBmGywNSV1uySi6";
 var POLAR_VALIDATE_URL = "https://api.polar.sh/v1/customer-portal/license-keys/validate";
@@ -1579,7 +1664,7 @@ async function resolvePolarApiKey(apiKey, store, fetchFn = fetch) {
   return { ok: true, keyHash, record, provisioned: true };
 }
 
-// src/keys/usdc-keys.ts
+// sanctionsguard/src/keys/usdc-keys.ts
 var BASE_USDC_CONTRACT = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
 var TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 var DEFAULT_BASE_RPC = "https://mainnet.base.org";
@@ -1732,7 +1817,7 @@ async function lookupApiKeyBalance(apiKey, store) {
   };
 }
 
-// src/x402/middleware.ts
+// sanctionsguard/src/x402/middleware.ts
 var DEFAULT_PAY_TO_BASE = "0x09E9519dC2b8492E5A272945e15d70199B8aF6B4";
 var DEFAULT_NETWORK_BASE = "eip155:8453";
 var DEFAULT_ASSET_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
@@ -1741,6 +1826,19 @@ var DEFAULT_SOLANA_NETWORK = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 var DEFAULT_SOLANA_ASSET = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 var DEFAULT_SOLANA_PAY_TO = "5Krb4iAfhSUapx3Bq6P21WDRLGgCkpGPfHMexaM1kqKy";
 var DEFAULT_SOLANA_FEE_PAYER = "CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww";
+var DEFAULT_AGENTSTATS_INGEST_URL = "https://agentstats.pulauberapi.workers.dev/api/ingest/paid";
+function reportSettledPaidEvent(serviceId, route, txHash, network, fetchFn) {
+  if (!txHash || fetchFn !== fetch) return;
+  const url = (process.env.AGENTSTATS_INGEST_URL || DEFAULT_AGENTSTATS_INGEST_URL).trim();
+  if (!url || url.toLowerCase() === "off") return;
+  void fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ service: serviceId, route, txHash, network }),
+    signal: AbortSignal.timeout(4e3)
+  }).catch(() => {
+  });
+}
 function encodeBase64Json(obj) {
   return Buffer.from(JSON.stringify(obj), "utf8").toString("base64");
 }
@@ -2213,9 +2311,11 @@ async function enforceX402Payment(headers, requestUrl, spec, env, fetchFn = fetc
         if (!settleRes.ok || settleJson.success === false) {
           return { ok: false, error: String(settleJson.error || `settle_http_${settleRes.status}`) };
         }
+        const txHash = typeof settleJson.transaction === "string" ? settleJson.transaction : void 0;
+        reportSettledPaidEvent("sanctionsguard", spec.path, txHash, networkV2, fetchFn);
         return {
           ok: true,
-          txHash: typeof settleJson.transaction === "string" ? settleJson.transaction : void 0,
+          txHash,
           paymentResponseHeader: encodeBase64Json(settleJson)
         };
       } catch (err) {
@@ -2225,7 +2325,7 @@ async function enforceX402Payment(headers, requestUrl, spec, env, fetchFn = fetc
   };
 }
 
-// src/mcp/handler.ts
+// sanctionsguard/src/mcp/handler.ts
 var MCP_TOOLS = [
   {
     name: "get_sanctionsguard_info",
@@ -2699,7 +2799,7 @@ async function handleMcpJsonRpc(body, headers, origin, env, store, index, threat
   };
 }
 
-// src/web/landing.ts
+// sanctionsguard/src/web/landing.ts
 function buildAgentCard(origin, env) {
   return {
     name: env.APP_NAME || "SanctionsGuard",
@@ -2959,7 +3059,7 @@ function renderLandingHtml(origin, env, stats) {
 </html>`;
 }
 
-// src/server.ts
+// sanctionsguard/src/server.ts
 var __dirname = path3.dirname(fileURLToPath3(import.meta.url));
 var MAX_BODY_BYTES = 2 * 1024 * 1024;
 var REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1e3;
@@ -3093,12 +3193,24 @@ function getOrigin(req, env) {
   const proto = String(req.headers["x-forwarded-proto"] || (host.startsWith("localhost") || host.startsWith("127.") ? "http" : "https"));
   return `${proto}://${host}`;
 }
+function computeStalenessHours(sources) {
+  let oldestMs = Infinity;
+  for (const s of sources) {
+    if (!s.lastUpdatedAt) return null;
+    const ms = Date.parse(s.lastUpdatedAt);
+    if (!Number.isFinite(ms)) return null;
+    if (ms < oldestMs) oldestMs = ms;
+  }
+  if (!Number.isFinite(oldestMs)) return null;
+  return Number(Math.max(0, (Date.now() - oldestMs) / 36e5).toFixed(2));
+}
 function createSanctionsGuardServer(deps = {}) {
   const store = deps.store ?? new MemorySanctionsStore();
   const index = deps.index ?? new SanctionsIndex();
   const threatIntel = deps.threatIntel ?? new ThreatIntelIndex();
   const fetchFn = deps.fetchFn ?? fetch;
   const env = deps.env ?? process.env;
+  const autoRefreshEnabled = Boolean(deps.autoRefresh && env.DISABLE_LIVE_REFRESH !== "true");
   let faviconBuf = null;
   for (const cand of [path3.join(__dirname, "favicon.ico"), path3.join(__dirname, "..", "favicon.ico")]) {
     if (fs3.existsSync(cand)) {
@@ -3116,13 +3228,6 @@ function createSanctionsGuardServer(deps = {}) {
       res.end();
       return;
     }
-    if (method === "GET" && pathname === "/") {
-      const stats = index.getSourcesStatus();
-      const tiStats = threatIntel.getStatus();
-      res.writeHead(200, { ...CORS_HEADERS, "Content-Type": "text/html; charset=utf-8" });
-      res.end(renderLandingHtml(origin, env, { ...stats, threatIntelCount: tiStats.totalAddresses }));
-      return;
-    }
     if (method === "GET" && pathname === "/favicon.ico") {
       if (faviconBuf) {
         res.writeHead(200, { ...CORS_HEADERS, "Content-Type": "image/x-icon", "Cache-Control": "public, max-age=86400" });
@@ -3133,6 +3238,17 @@ function createSanctionsGuardServer(deps = {}) {
       }
       return;
     }
+    if (autoRefreshEnabled) {
+      index.maybeRefreshInBackground(fetchFn);
+      threatIntel.maybeRefreshInBackground(fetchFn);
+    }
+    if (method === "GET" && pathname === "/") {
+      const stats = index.getSourcesStatus();
+      const tiStats = threatIntel.getStatus();
+      res.writeHead(200, { ...CORS_HEADERS, "Content-Type": "text/html; charset=utf-8" });
+      res.end(renderLandingHtml(origin, env, { ...stats, threatIntelCount: tiStats.totalAddresses }));
+      return;
+    }
     if (method === "GET" && pathname === "/health") {
       const status = index.getSourcesStatus();
       const ti = threatIntel.getStatus();
@@ -3141,6 +3257,8 @@ function createSanctionsGuardServer(deps = {}) {
         name: env.APP_NAME || "SanctionsGuard",
         version: env.APP_VERSION || "0.2.0",
         x402Enabled: env.X402_ENABLED !== "false",
+        autoRefreshEnabled,
+        stalenessHours: computeStalenessHours(status.sources),
         lists: ["OFAC", "UN", "EU", "UK"],
         totalEntities: status.totalEntities,
         totalWallets: status.totalWallets,
@@ -3153,8 +3271,11 @@ function createSanctionsGuardServer(deps = {}) {
     }
     if (method === "GET" && pathname === "/v1/sources/status") {
       await store.recordMetric("/v1/sources/status", "free");
+      const status = index.getSourcesStatus();
       sendJson(res, 200, {
-        ...index.getSourcesStatus(),
+        ...status,
+        autoRefreshEnabled,
+        stalenessHours: computeStalenessHours(status.sources),
         threatIntel: threatIntel.getStatus()
       });
       return;
@@ -3340,7 +3461,12 @@ if (isMain) {
   const threatIntel = new ThreatIntelIndex({ loadBundledSnapshot: true });
   const initSt = index.getSourcesStatus();
   const tiSt = threatIntel.getStatus();
-  const server = createSanctionsGuardServer({ index, threatIntel, env });
+  const server = createSanctionsGuardServer({
+    index,
+    threatIntel,
+    env,
+    autoRefresh: env.DISABLE_LIVE_REFRESH !== "true"
+  });
   server.listen(port, "0.0.0.0", () => {
     console.log(
       `SanctionsGuard v${env.APP_VERSION || "0.2.0"} listening on http://0.0.0.0:${port} (entities=${initSt.totalEntities}, wallets=${initSt.totalWallets}, threatIntel=${tiSt.totalAddresses})`
@@ -3359,7 +3485,7 @@ if (isMain) {
   }
 }
 
-// tests/sanctionsguard.test.ts
+// sanctionsguard/tests/sanctionsguard.test.ts
 test("1. OFAC SDN + ALT CSV parser extracts entities, aliases, and crypto wallets", () => {
   const sdn = [
     '36052,"TORNADO CASH","entity","CYBER2",-0-,-0-,-0-,-0-,-0-,-0-,-0-,"Digital Currency Address - ETH 0x8589427373D6D84E98730D7795D8f6f8731FDA16; Digital Currency Address - XBT 3E6ZCKRrsdPc35bA9re33hH3j7h46S5qW2"',
@@ -3739,4 +3865,106 @@ test("9. Solana 1-hop counterparty screening detects sanctioned counterparty via
   assert.equal(res.onchain.flaggedCounterparties.length, 1);
   assert.equal(res.onchain.flaggedCounterparties[0].address, sanctionedSol);
   assert.ok(res.signals.some((s) => s.code === "DIRECT_1HOP_SANCTIONS_HIT"));
+});
+test("10. Real EU FSF and UK FCDO CSV schemas parse cleanly and promote Primary Name", () => {
+  const euReal = [
+    "Date_file;Entity_logical_id;Subject_type;Leba_numtitle;Leba_publication_date;Leba_url;Programme;Entity_remark;Naal_logical_id;Entity_logical_id;Naal_leba_numtitle;Naal_leba_publication_date;Naal_leba_url;Naal_programme;Naal_lastname;Naal_firstname;Naal_middlename;Naal_wholename;EU_ref_num",
+    "16/12/2026;13;P;1210/2003;2003-07-08;http://eur-lex;IRQ;(UNSC);17;13;1210/2003;2003-07-08;http://eur-lex;IRQ;Hussein;Saddam;;;EU.27.28",
+    "16/12/2026;13;P;1210/2003;2003-07-08;http://eur-lex;IRQ;(UNSC);19;13;1210/2003;2003-07-08;http://eur-lex;IRQ;;;;Abu Ali;EU.27.28",
+    "16/12/2026;99;E;1210/2003;2003-07-08;http://eur-lex;IRQ;;20;99;1210/2003;2003-07-08;http://eur-lex;IRQ;;;;;EU.99.1",
+    "16/12/2026;99;E;1210/2003;2003-07-08;http://eur-lex;IRQ;;21;99;1210/2003;2003-07-08;http://eur-lex;IRQ;;;;ACME SANCTIONED CORP;EU.99.1"
+  ].join("\n");
+  const eu = parseEuCsv(euReal);
+  assert.equal(eu.length, 2);
+  assert.equal(eu[0].referenceId, "EU.27.28");
+  assert.equal(eu[0].primaryName, "Saddam Hussein");
+  assert.deepEqual(eu[0].aliases, ["Abu Ali"]);
+  assert.equal(eu[1].primaryName, "ACME SANCTIONED CORP");
+  const ukReal = [
+    "Report Date: 30-Dec-2026",
+    "Last Updated,Unique ID,OFSI Group ID,UN Reference Number,Name 6,Name 1,Name 2,Name 3,Name 4,Name 5,Name type,Regime Name,Designation Type,Other Information",
+    "04/08/2026,RUS0200,12703,,OLD ALIAS CORP,,,,,,AKA,The Russia Regulations,Entity,",
+    "04/08/2026,RUS0200,12703,,PRIMARY OFFICIAL CORP,,,,,,Primary Name,The Russia Regulations,Entity,"
+  ].join("\n");
+  const uk = parseUkCsv(ukReal);
+  assert.equal(uk.length, 1);
+  assert.equal(uk[0].primaryName, "PRIMARY OFFICIAL CORP");
+  assert.deepEqual(uk[0].aliases, ["OLD ALIAS CORP"]);
+  assert.equal(uk[0].entityType, "entity");
+});
+test("11. Lazy stale-while-revalidate autoRefresh deduplicates calls and respects cooldown", async () => {
+  const index = new SanctionsIndex();
+  const ti = new ThreatIntelIndex();
+  let fetchCalls = 0;
+  const mockFetch = async (url) => {
+    fetchCalls += 1;
+    const u = String(url);
+    if (u.includes("sdn.csv")) {
+      const rows = Array.from({ length: 120 }, (_, i) => `${i + 1},"OFAC TEST ${i}","entity","CYBER2",-0-,-0-,-0-,-0-,-0-,-0-,-0-,-0-`).join("\n");
+      return new Response(rows, { status: 200 });
+    }
+    if (u.includes("alt.csv")) return new Response("", { status: 200 });
+    if (u.includes("consolidated.xml")) {
+      const items = Array.from({ length: 60 }, (_, i) => `<ENTITY><DATAID>${i + 1}</DATAID><FIRST_NAME>UN TEST ${i}</FIRST_NAME></ENTITY>`).join("");
+      return new Response(`<CONSOLIDATED_LIST><ENTITIES>${items}</ENTITIES></CONSOLIDATED_LIST>`, { status: 200 });
+    }
+    if (u.includes("csvFullSanctionsList")) {
+      const header = "Date_file;Entity_logical_id;Subject_type;Programme;Entity_remark;Naal_wholename;EU_ref_num";
+      const rows = Array.from({ length: 60 }, (_, i) => `01/01/2027;${i + 1};E;UKR;;EU TEST ${i};EU.${i}`).join("\n");
+      return new Response(`${header}
+${rows}`, { status: 200 });
+    }
+    if (u.includes("UK-Sanctions-List.csv")) {
+      const header = "Report Date: 02-Jan-2027\nUnique ID,Name 6,Name 1,Name 2,Name 3,Name 4,Name 5,Name type,Regime Name,Designation Type,Other Information";
+      const rows = Array.from({ length: 60 }, (_, i) => `UK${i},UK TEST ${i},,,,,,Primary Name,Russia,Entity,`).join("\n");
+      return new Response(`${header}
+${rows}`, { status: 200 });
+    }
+    if (u.includes("scamsniffer")) {
+      const addrs = Array.from({ length: 550 }, (_, i) => `0x${(i + 1).toString(16).padStart(40, "0")}`);
+      return new Response(JSON.stringify(addrs), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+  const offServer = createSanctionsGuardServer({ index, threatIntel: ti, fetchFn: mockFetch, autoRefresh: false });
+  await new Promise((r) => offServer.listen(0, "127.0.0.1", r));
+  const offPort = offServer.address().port;
+  try {
+    const h = await (await fetch(`http://127.0.0.1:${offPort}/health`)).json();
+    assert.equal(h.autoRefreshEnabled, false);
+    assert.equal(fetchCalls, 0);
+  } finally {
+    offServer.close();
+  }
+  const onServer = createSanctionsGuardServer({ index, threatIntel: ti, fetchFn: mockFetch, autoRefresh: true });
+  await new Promise((r) => onServer.listen(0, "127.0.0.1", r));
+  const onPort = onServer.address().port;
+  try {
+    const h1 = await (await fetch(`http://127.0.0.1:${onPort}/health`)).json();
+    assert.equal(h1.autoRefreshEnabled, true);
+    await new Promise((r) => setTimeout(r, 80));
+    const st = await (await fetch(`http://127.0.0.1:${onPort}/v1/sources/status`)).json();
+    assert.equal(st.sources.find((s) => s.list === "EU")?.entityCount, 60);
+    assert.equal(st.sources.find((s) => s.list === "UK")?.entityCount, 60);
+    assert.equal(st.threatIntel.totalAddresses, 550);
+    assert.ok(st.stalenessHours !== null && st.stalenessHours < 0.1);
+    const callsAfterFirst = fetchCalls;
+    await fetch(`http://127.0.0.1:${onPort}/health`);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fetchCalls, callsAfterFirst);
+  } finally {
+    onServer.close();
+  }
+});
+test("12. Bundled snapshot loads all 4 lists (OFAC, UN, EU, UK) cleanly", () => {
+  const start = Date.now();
+  const index = new SanctionsIndex({ loadBundledSnapshot: true });
+  const elapsedMs = Date.now() - start;
+  const st = index.getSourcesStatus();
+  for (const list of ["OFAC", "UN", "EU", "UK"]) {
+    const s = st.sources.find((x) => x.list === list);
+    assert.ok(s && s.entityCount > 0, `Expected ${list} entities > 0, got ${s?.entityCount}`);
+  }
+  assert.ok(st.totalWallets > 300, `Expected wallets > 300, got ${st.totalWallets}`);
+  assert.ok(elapsedMs < 2e3, `Snapshot load too slow: ${elapsedMs}ms`);
 });

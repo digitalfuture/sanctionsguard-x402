@@ -164,6 +164,19 @@ export interface ServerDeps {
   threatIntel?: ThreatIntelIndex;
   fetchFn?: typeof fetch;
   env?: Env;
+  autoRefresh?: boolean;
+}
+
+function computeStalenessHours(sources: Array<{ lastUpdatedAt: string | null }>): number | null {
+  let oldestMs = Infinity;
+  for (const s of sources) {
+    if (!s.lastUpdatedAt) return null;
+    const ms = Date.parse(s.lastUpdatedAt);
+    if (!Number.isFinite(ms)) return null;
+    if (ms < oldestMs) oldestMs = ms;
+  }
+  if (!Number.isFinite(oldestMs)) return null;
+  return Number(Math.max(0, (Date.now() - oldestMs) / 3_600_000).toFixed(2));
 }
 
 export function createSanctionsGuardServer(deps: ServerDeps = {}) {
@@ -172,6 +185,7 @@ export function createSanctionsGuardServer(deps: ServerDeps = {}) {
   const threatIntel = deps.threatIntel ?? new ThreatIntelIndex();
   const fetchFn = deps.fetchFn ?? fetch;
   const env: Env = deps.env ?? (process.env as unknown as Env);
+  const autoRefreshEnabled = Boolean(deps.autoRefresh && env.DISABLE_LIVE_REFRESH !== "true");
 
   let faviconBuf: Buffer | null = null;
   for (const cand of [path.join(__dirname, "favicon.ico"), path.join(__dirname, "..", "favicon.ico")]) {
@@ -193,14 +207,6 @@ export function createSanctionsGuardServer(deps: ServerDeps = {}) {
       return;
     }
 
-    if (method === "GET" && pathname === "/") {
-      const stats = index.getSourcesStatus();
-      const tiStats = threatIntel.getStatus();
-      res.writeHead(200, { ...CORS_HEADERS, "Content-Type": "text/html; charset=utf-8" });
-      res.end(renderLandingHtml(origin, env, { ...stats, threatIntelCount: tiStats.totalAddresses }));
-      return;
-    }
-
     if (method === "GET" && pathname === "/favicon.ico") {
       if (faviconBuf) {
         res.writeHead(200, { ...CORS_HEADERS, "Content-Type": "image/x-icon", "Cache-Control": "public, max-age=86400" });
@@ -212,6 +218,19 @@ export function createSanctionsGuardServer(deps: ServerDeps = {}) {
       return;
     }
 
+    if (autoRefreshEnabled) {
+      index.maybeRefreshInBackground(fetchFn);
+      threatIntel.maybeRefreshInBackground(fetchFn);
+    }
+
+    if (method === "GET" && pathname === "/") {
+      const stats = index.getSourcesStatus();
+      const tiStats = threatIntel.getStatus();
+      res.writeHead(200, { ...CORS_HEADERS, "Content-Type": "text/html; charset=utf-8" });
+      res.end(renderLandingHtml(origin, env, { ...stats, threatIntelCount: tiStats.totalAddresses }));
+      return;
+    }
+
     if (method === "GET" && pathname === "/health") {
       const status = index.getSourcesStatus();
       const ti = threatIntel.getStatus();
@@ -220,6 +239,8 @@ export function createSanctionsGuardServer(deps: ServerDeps = {}) {
         name: env.APP_NAME || "SanctionsGuard",
         version: env.APP_VERSION || "0.2.0",
         x402Enabled: env.X402_ENABLED !== "false",
+        autoRefreshEnabled,
+        stalenessHours: computeStalenessHours(status.sources),
         lists: ["OFAC", "UN", "EU", "UK"],
         totalEntities: status.totalEntities,
         totalWallets: status.totalWallets,
@@ -233,8 +254,11 @@ export function createSanctionsGuardServer(deps: ServerDeps = {}) {
 
     if (method === "GET" && pathname === "/v1/sources/status") {
       await store.recordMetric("/v1/sources/status", "free");
+      const status = index.getSourcesStatus();
       sendJson(res, 200, {
-        ...index.getSourcesStatus(),
+        ...status,
+        autoRefreshEnabled,
+        stalenessHours: computeStalenessHours(status.sources),
         threatIntel: threatIntel.getStatus(),
       });
       return;
@@ -436,7 +460,12 @@ if (isMain) {
   const threatIntel = new ThreatIntelIndex({ loadBundledSnapshot: true });
   const initSt = index.getSourcesStatus();
   const tiSt = threatIntel.getStatus();
-  const server = createSanctionsGuardServer({ index, threatIntel, env });
+  const server = createSanctionsGuardServer({
+    index,
+    threatIntel,
+    env,
+    autoRefresh: env.DISABLE_LIVE_REFRESH !== "true",
+  });
   server.listen(port, "0.0.0.0", () => {
     console.log(
       `SanctionsGuard v${env.APP_VERSION || "0.2.0"} listening on http://0.0.0.0:${port} (entities=${initSt.totalEntities}, wallets=${initSt.totalWallets}, threatIntel=${tiSt.totalAddresses})`

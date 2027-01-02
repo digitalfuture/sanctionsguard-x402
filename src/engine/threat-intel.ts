@@ -39,6 +39,8 @@ export class ThreatIntelIndex {
   private lastUpdatedAt: string | null = null;
   private lastStatus: "seed" | "ok" | "error" = "seed";
   private sources: ThreatIntelStatus["sources"] = [];
+  private refreshPromise: Promise<void> | null = null;
+  private lastRefreshAttemptMs = 0;
 
   constructor(opts: { loadBundledSnapshot?: boolean } = {}) {
     if (opts.loadBundledSnapshot && this.tryLoadSnapshot()) {
@@ -104,20 +106,49 @@ export class ThreatIntelIndex {
     ];
   }
 
-  async refreshLive(fetchFn: typeof fetch = fetch, timeoutMs = 20_000): Promise<void> {
-    try {
-      const res = await fetchFn(SCAMSNIFFER_ADDRESS_URL, { signal: AbortSignal.timeout(timeoutMs) });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const raw = (await res.json()) as unknown;
-      if (!Array.isArray(raw)) throw new Error("Invalid ScamSniffer JSON");
-      const valid = raw
-        .map((x) => String(x || "").trim().toLowerCase())
-        .filter((x) => /^0x[0-9a-f]{40}$/.test(x));
-      if (valid.length < 500) throw new Error(`Unexpected ScamSniffer count: ${valid.length}`);
-      this.setAddresses(valid, "ok", new Date().toISOString());
-    } catch {
-      this.lastStatus = "error";
+  isStale(ttlMs = 6 * 60 * 60 * 1000, nowMs = Date.now()): boolean {
+    if (this.map.size < 100 || this.lastStatus === "seed" || !this.lastUpdatedAt) return true;
+    const parsed = Date.parse(this.lastUpdatedAt);
+    return !Number.isFinite(parsed) || nowMs - parsed >= ttlMs;
+  }
+
+  maybeRefreshInBackground(
+    fetchFn: typeof fetch = fetch,
+    opts: { ttlMs?: number; errorCooldownMs?: number; nowMs?: number } = {}
+  ): boolean {
+    const ttlMs = opts.ttlMs ?? 6 * 60 * 60 * 1000;
+    const errorCooldownMs = opts.errorCooldownMs ?? 30 * 60 * 1000;
+    const nowMs = opts.nowMs ?? Date.now();
+    if (this.refreshPromise) return false;
+    if (!this.isStale(ttlMs, nowMs)) return false;
+    if (this.lastRefreshAttemptMs > 0 && nowMs - this.lastRefreshAttemptMs < errorCooldownMs) {
+      return false;
     }
+    void this.refreshLive(fetchFn);
+    return true;
+  }
+
+  async refreshLive(fetchFn: typeof fetch = fetch, timeoutMs = 20_000): Promise<void> {
+    if (this.refreshPromise) return this.refreshPromise;
+    this.lastRefreshAttemptMs = Date.now();
+    this.refreshPromise = (async () => {
+      try {
+        const res = await fetchFn(SCAMSNIFFER_ADDRESS_URL, { signal: AbortSignal.timeout(timeoutMs) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const raw = (await res.json()) as unknown;
+        if (!Array.isArray(raw)) throw new Error("Invalid ScamSniffer JSON");
+        const valid = raw
+          .map((x) => String(x || "").trim().toLowerCase())
+          .filter((x) => /^0x[0-9a-f]{40}$/.test(x));
+        if (valid.length < 500) throw new Error(`Unexpected ScamSniffer count: ${valid.length}`);
+        this.setAddresses(valid, "ok", new Date().toISOString());
+      } catch {
+        this.lastStatus = "error";
+      }
+    })().finally(() => {
+      this.refreshPromise = null;
+    });
+    return this.refreshPromise;
   }
 
   checkAddress(rawAddress: string): ThreatIntelHit[] {

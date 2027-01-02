@@ -442,3 +442,117 @@ test("9. Solana 1-hop counterparty screening detects sanctioned counterparty via
   assert.equal(res.onchain.flaggedCounterparties[0].address, sanctionedSol);
   assert.ok(res.signals.some((s) => s.code === "DIRECT_1HOP_SANCTIONS_HIT"));
 });
+
+test("10. Real EU FSF and UK FCDO CSV schemas parse cleanly and promote Primary Name", () => {
+  const euReal = [
+    "Date_file;Entity_logical_id;Subject_type;Leba_numtitle;Leba_publication_date;Leba_url;Programme;Entity_remark;Naal_logical_id;Entity_logical_id;Naal_leba_numtitle;Naal_leba_publication_date;Naal_leba_url;Naal_programme;Naal_lastname;Naal_firstname;Naal_middlename;Naal_wholename;EU_ref_num",
+    "16/12/2026;13;P;1210/2003;2003-07-08;http://eur-lex;IRQ;(UNSC);17;13;1210/2003;2003-07-08;http://eur-lex;IRQ;Hussein;Saddam;;;EU.27.28",
+    "16/12/2026;13;P;1210/2003;2003-07-08;http://eur-lex;IRQ;(UNSC);19;13;1210/2003;2003-07-08;http://eur-lex;IRQ;;;;Abu Ali;EU.27.28",
+    "16/12/2026;99;E;1210/2003;2003-07-08;http://eur-lex;IRQ;;20;99;1210/2003;2003-07-08;http://eur-lex;IRQ;;;;;EU.99.1",
+    "16/12/2026;99;E;1210/2003;2003-07-08;http://eur-lex;IRQ;;21;99;1210/2003;2003-07-08;http://eur-lex;IRQ;;;;ACME SANCTIONED CORP;EU.99.1",
+  ].join("\n");
+  const eu = parseEuCsv(euReal);
+  assert.equal(eu.length, 2);
+  assert.equal(eu[0].referenceId, "EU.27.28");
+  assert.equal(eu[0].primaryName, "Saddam Hussein");
+  assert.deepEqual(eu[0].aliases, ["Abu Ali"]);
+  assert.equal(eu[1].primaryName, "ACME SANCTIONED CORP");
+
+  const ukReal = [
+    "Report Date: 30-Dec-2026",
+    "Last Updated,Unique ID,OFSI Group ID,UN Reference Number,Name 6,Name 1,Name 2,Name 3,Name 4,Name 5,Name type,Regime Name,Designation Type,Other Information",
+    "04/08/2026,RUS0200,12703,,OLD ALIAS CORP,,,,,,AKA,The Russia Regulations,Entity,",
+    "04/08/2026,RUS0200,12703,,PRIMARY OFFICIAL CORP,,,,,,Primary Name,The Russia Regulations,Entity,",
+  ].join("\n");
+  const uk = parseUkCsv(ukReal);
+  assert.equal(uk.length, 1);
+  assert.equal(uk[0].primaryName, "PRIMARY OFFICIAL CORP");
+  assert.deepEqual(uk[0].aliases, ["OLD ALIAS CORP"]);
+  assert.equal(uk[0].entityType, "entity");
+});
+
+test("11. Lazy stale-while-revalidate autoRefresh deduplicates calls and respects cooldown", async () => {
+  const index = new SanctionsIndex();
+  const ti = new ThreatIntelIndex();
+  let fetchCalls = 0;
+
+  const mockFetch: typeof fetch = async (url) => {
+    fetchCalls += 1;
+    const u = String(url);
+    if (u.includes("sdn.csv")) {
+      const rows = Array.from({ length: 120 }, (_, i) => `${i + 1},"OFAC TEST ${i}","entity","CYBER2",-0-,-0-,-0-,-0-,-0-,-0-,-0-,-0-`).join("\n");
+      return new Response(rows, { status: 200 });
+    }
+    if (u.includes("alt.csv")) return new Response("", { status: 200 });
+    if (u.includes("consolidated.xml")) {
+      const items = Array.from({ length: 60 }, (_, i) => `<ENTITY><DATAID>${i + 1}</DATAID><FIRST_NAME>UN TEST ${i}</FIRST_NAME></ENTITY>`).join("");
+      return new Response(`<CONSOLIDATED_LIST><ENTITIES>${items}</ENTITIES></CONSOLIDATED_LIST>`, { status: 200 });
+    }
+    if (u.includes("csvFullSanctionsList")) {
+      const header = "Date_file;Entity_logical_id;Subject_type;Programme;Entity_remark;Naal_wholename;EU_ref_num";
+      const rows = Array.from({ length: 60 }, (_, i) => `01/01/2027;${i + 1};E;UKR;;EU TEST ${i};EU.${i}`).join("\n");
+      return new Response(`${header}\n${rows}`, { status: 200 });
+    }
+    if (u.includes("UK-Sanctions-List.csv")) {
+      const header = "Report Date: 02-Jan-2027\nUnique ID,Name 6,Name 1,Name 2,Name 3,Name 4,Name 5,Name type,Regime Name,Designation Type,Other Information";
+      const rows = Array.from({ length: 60 }, (_, i) => `UK${i},UK TEST ${i},,,,,,Primary Name,Russia,Entity,`).join("\n");
+      return new Response(`${header}\n${rows}`, { status: 200 });
+    }
+    if (u.includes("scamsniffer")) {
+      const addrs = Array.from({ length: 550 }, (_, i) => `0x${(i + 1).toString(16).padStart(40, "0")}`);
+      return new Response(JSON.stringify(addrs), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  // Disabled autoRefresh never hits network
+  const offServer = createSanctionsGuardServer({ index, threatIntel: ti, fetchFn: mockFetch, autoRefresh: false });
+  await new Promise<void>((r) => offServer.listen(0, "127.0.0.1", r));
+  const offPort = (offServer.address() as { port: number }).port;
+  try {
+    const h = (await (await fetch(`http://127.0.0.1:${offPort}/health`)).json()) as { autoRefreshEnabled: boolean };
+    assert.equal(h.autoRefreshEnabled, false);
+    assert.equal(fetchCalls, 0);
+  } finally {
+    offServer.close();
+  }
+
+  // Enabled autoRefresh triggers exactly 1 background cycle on stale index
+  const onServer = createSanctionsGuardServer({ index, threatIntel: ti, fetchFn: mockFetch, autoRefresh: true });
+  await new Promise<void>((r) => onServer.listen(0, "127.0.0.1", r));
+  const onPort = (onServer.address() as { port: number }).port;
+  try {
+    const h1 = (await (await fetch(`http://127.0.0.1:${onPort}/health`)).json()) as { autoRefreshEnabled: boolean };
+    assert.equal(h1.autoRefreshEnabled, true);
+    await new Promise((r) => setTimeout(r, 80));
+    const st = (await (await fetch(`http://127.0.0.1:${onPort}/v1/sources/status`)).json()) as {
+      sources: Array<{ list: string; entityCount: number }>;
+      stalenessHours: number | null;
+      threatIntel: { totalAddresses: number };
+    };
+    assert.equal(st.sources.find((s) => s.list === "EU")?.entityCount, 60);
+    assert.equal(st.sources.find((s) => s.list === "UK")?.entityCount, 60);
+    assert.equal(st.threatIntel.totalAddresses, 550);
+    assert.ok(st.stalenessHours !== null && st.stalenessHours < 0.1);
+    const callsAfterFirst = fetchCalls;
+    // Subsequent call within cooldown must not trigger another refresh
+    await fetch(`http://127.0.0.1:${onPort}/health`);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fetchCalls, callsAfterFirst);
+  } finally {
+    onServer.close();
+  }
+});
+
+test("12. Bundled snapshot loads all 4 lists (OFAC, UN, EU, UK) cleanly", () => {
+  const start = Date.now();
+  const index = new SanctionsIndex({ loadBundledSnapshot: true });
+  const elapsedMs = Date.now() - start;
+  const st = index.getSourcesStatus();
+  for (const list of ["OFAC", "UN", "EU", "UK"]) {
+    const s = st.sources.find((x) => x.list === list);
+    assert.ok(s && s.entityCount > 0, `Expected ${list} entities > 0, got ${s?.entityCount}`);
+  }
+  assert.ok(st.totalWallets > 300, `Expected wallets > 300, got ${st.totalWallets}`);
+  assert.ok(elapsedMs < 2000, `Snapshot load too slow: ${elapsedMs}ms`);
+});

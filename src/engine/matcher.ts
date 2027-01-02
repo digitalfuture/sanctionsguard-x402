@@ -123,6 +123,8 @@ export class SanctionsIndex {
   private datasetDigest = "";
   private statuses = new Map<SanctionList, SourceStatus>();
   private refreshPromise: Promise<void> | null = null;
+  private lastRefreshAttemptMs = 0;
+  private lastRefreshErrorMs = 0;
 
   constructor(opts: { loadBundledSnapshot?: boolean } = {}) {
     if (opts.loadBundledSnapshot && this.tryLoadSnapshot()) {
@@ -324,62 +326,86 @@ export class SanctionsIndex {
     };
   }
 
-  async refreshLiveSources(fetchFn: typeof fetch = fetch, timeoutMs = 60_000): Promise<void> {
+  isStale(ttlMs = 6 * 60 * 60 * 1000, nowMs = Date.now()): boolean {
+    for (const l of ALL_LISTS) {
+      const st = this.statuses.get(l);
+      if (!st || st.entityCount === 0 || st.lastStatus === "seed" || !st.lastUpdatedAt) return true;
+      const parsed = Date.parse(st.lastUpdatedAt);
+      if (!Number.isFinite(parsed) || nowMs - parsed >= ttlMs) return true;
+    }
+    return false;
+  }
+
+  maybeRefreshInBackground(
+    fetchFn: typeof fetch = fetch,
+    opts: { ttlMs?: number; errorCooldownMs?: number; nowMs?: number } = {}
+  ): boolean {
+    const ttlMs = opts.ttlMs ?? 6 * 60 * 60 * 1000;
+    const errorCooldownMs = opts.errorCooldownMs ?? 30 * 60 * 1000;
+    const nowMs = opts.nowMs ?? Date.now();
+    if (this.refreshPromise) return false;
+    if (!this.isStale(ttlMs, nowMs)) return false;
+    if (this.lastRefreshAttemptMs > 0 && nowMs - this.lastRefreshAttemptMs < errorCooldownMs) {
+      return false;
+    }
+    void this.refreshLiveSources(fetchFn);
+    return true;
+  }
+
+  async refreshLiveSources(fetchFn: typeof fetch = fetch, timeoutMs = 90_000): Promise<void> {
     if (this.refreshPromise) return this.refreshPromise;
+    this.lastRefreshAttemptMs = Date.now();
     this.refreshPromise = (async () => {
       const fetchText = async (url: string) => {
-        const res = await fetchFn(url, { signal: AbortSignal.timeout(timeoutMs) });
+        const res = await fetchFn(url, {
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: { "User-Agent": "SanctionsGuard/0.2.1 (+https://sanctionsguard.cloud.run)" },
+        });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.text();
       };
 
-      const tasks = [
-        (async () => {
-          try {
-            const [sdn, alt] = await Promise.all([
-              fetchText(OFFICIAL_FEED_URLS.OFAC_SDN),
-              fetchText(OFFICIAL_FEED_URLS.OFAC_ALT).catch(() => ""),
-            ]);
-            const parsed = parseOfacCsv(sdn, alt);
-            if (parsed.length < 100) throw new Error(`Unexpected OFAC count: ${parsed.length}`);
-            this.replaceList("OFAC", parsed, "ok");
-          } catch (err) {
-            this.replaceList("OFAC", [], "error", err instanceof Error ? err.message : "ofac_error");
-          }
-        })(),
-        (async () => {
-          try {
-            const xml = await fetchText(OFFICIAL_FEED_URLS.UN_CONSOLIDATED);
-            const parsed = parseUnXml(xml);
-            if (parsed.length < 50) throw new Error(`Unexpected UN count: ${parsed.length}`);
-            this.replaceList("UN", parsed, "ok");
-          } catch (err) {
-            this.replaceList("UN", [], "error", err instanceof Error ? err.message : "un_error");
-          }
-        })(),
-        (async () => {
-          try {
-            const csv = await fetchText(OFFICIAL_FEED_URLS.EU_FSF_CSV);
-            const parsed = parseEuCsv(csv);
-            if (parsed.length < 50) throw new Error(`Unexpected EU count: ${parsed.length}`);
-            this.replaceList("EU", parsed, "ok");
-          } catch (err) {
-            this.replaceList("EU", [], "error", err instanceof Error ? err.message : "eu_error");
-          }
-        })(),
-        (async () => {
-          try {
-            const csv = await fetchText(OFFICIAL_FEED_URLS.UK_FCDO_CSV);
-            const parsed = parseUkCsv(csv);
-            if (parsed.length < 50) throw new Error(`Unexpected UK count: ${parsed.length}`);
-            this.replaceList("UK", parsed, "ok");
-          } catch (err) {
-            this.replaceList("UK", [], "error", err instanceof Error ? err.message : "uk_error");
-          }
-        })(),
-      ];
+      // Run feeds sequentially to keep peak RAM low on 512 MiB Cloud Run instances
+      try {
+        const sdn = await fetchText(OFFICIAL_FEED_URLS.OFAC_SDN);
+        const alt = await fetchText(OFFICIAL_FEED_URLS.OFAC_ALT).catch(() => "");
+        const parsed = parseOfacCsv(sdn, alt);
+        if (parsed.length < 100) throw new Error(`Unexpected OFAC count: ${parsed.length}`);
+        this.replaceList("OFAC", parsed, "ok");
+      } catch (err) {
+        this.lastRefreshErrorMs = Date.now();
+        this.replaceList("OFAC", [], "error", err instanceof Error ? err.message : "ofac_error");
+      }
 
-      await Promise.allSettled(tasks);
+      try {
+        const xml = await fetchText(OFFICIAL_FEED_URLS.UN_CONSOLIDATED);
+        const parsed = parseUnXml(xml);
+        if (parsed.length < 50) throw new Error(`Unexpected UN count: ${parsed.length}`);
+        this.replaceList("UN", parsed, "ok");
+      } catch (err) {
+        this.lastRefreshErrorMs = Date.now();
+        this.replaceList("UN", [], "error", err instanceof Error ? err.message : "un_error");
+      }
+
+      try {
+        const csv = await fetchText(OFFICIAL_FEED_URLS.EU_FSF_CSV);
+        const parsed = parseEuCsv(csv);
+        if (parsed.length < 50) throw new Error(`Unexpected EU count: ${parsed.length}`);
+        this.replaceList("EU", parsed, "ok");
+      } catch (err) {
+        this.lastRefreshErrorMs = Date.now();
+        this.replaceList("EU", [], "error", err instanceof Error ? err.message : "eu_error");
+      }
+
+      try {
+        const csv = await fetchText(OFFICIAL_FEED_URLS.UK_FCDO_CSV);
+        const parsed = parseUkCsv(csv);
+        if (parsed.length < 50) throw new Error(`Unexpected UK count: ${parsed.length}`);
+        this.replaceList("UK", parsed, "ok");
+      } catch (err) {
+        this.lastRefreshErrorMs = Date.now();
+        this.replaceList("UK", [], "error", err instanceof Error ? err.message : "uk_error");
+      }
     })().finally(() => {
       this.refreshPromise = null;
     });
