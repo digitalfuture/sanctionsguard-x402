@@ -16,7 +16,7 @@ export function buildAgentCard(origin: string, env: Env) {
       "Real-time sanctions & crypto AML screening (Level 1.5) against official US OFAC SDN, UN Security Council, EU FSF, UK FCDO, ScamSniffer phishing/drainer intel, and live public RPC pre-flight wallet checks with SHA-256 receipts. Dual-rail x402 v2 USDC + Polar.sh + Remote MCP.",
     url: origin,
     version: env.APP_VERSION || "0.2.0",
-    provider: { organization: "DigitalFuture", url: "https://digitalfuture.cloud.run" },
+    provider: { organization: "DigitalFuture", url: "https://digitalfuture.app" },
     capabilities: { streaming: false, pushNotifications: false },
     skills: [
       {
@@ -104,7 +104,7 @@ export function buildOpenApiJson(origin: string, specs: X402RouteSpec[], env: En
         "Zero-dependency real-time sanctions and Level 1.5 crypto wallet AML screening against official government lists (US OFAC SDN, UN Consolidated, EU FSF, UK FCDO), ScamSniffer phishing/drainer threat intel, and live public RPC telemetry (EOA/contract/EIP-7702/Solana 1-hop). Supports x402 v2 (Base & Solana USDC), Polar.sh DF_LIVE_ prepaid keys, and Remote MCP.",
       contact: {
         name: "DigitalFuture",
-        url: "https://digitalfuture.cloud.run",
+        url: "https://digitalfuture.app",
         email: "contact@pulauberapi.workers.dev",
       },
     },
@@ -249,7 +249,7 @@ export function renderLandingHtml(
       <a href="/.well-known/x402.json">x402.json</a>
       <a href="/.well-known/agent.json">agent.json</a>
       <a href="/llms.txt">llms.txt</a>
-      <a href="https://digitalfuture.cloud.run">DigitalFuture Hub</a>
+      <a href="https://digitalfuture.app">DigitalFuture Hub</a>
       <a href="https://github.com/digitalfuture/sanctionsguard-x402">GitHub</a>
     </footer>
   </div>

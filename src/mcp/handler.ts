@@ -331,7 +331,7 @@ export async function handleMcpJsonRpc(
                   service: "SanctionsGuard",
                   version: env.APP_VERSION || "0.2.0",
                   endpoint: origin,
-                  brandPortal: "https://digitalfuture.cloud.run",
+                  brandPortal: "https://digitalfuture.app",
                   coveredLists: ["OFAC SDN", "UN Consolidated", "EU FSF", "UK FCDO"],
                   threatIntelSources: ti.sources.map((s) => `${s.name} (${s.count})`),
                   totalEntities: status.totalEntities,

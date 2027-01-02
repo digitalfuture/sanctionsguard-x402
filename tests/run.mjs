@@ -1,8 +1,8 @@
-// sanctionsguard/tests/sanctionsguard.test.ts
+// tests/sanctionsguard.test.ts
 import test from "node:test";
 import assert from "node:assert/strict";
 
-// sanctionsguard/src/engine/parsers.ts
+// src/engine/parsers.ts
 var OFFICIAL_FEED_URLS = {
   OFAC_SDN: "https://sanctionslistservice.ofac.treas.gov/api/publicationpreview/exports/sdn.csv",
   OFAC_ALT: "https://sanctionslistservice.ofac.treas.gov/api/publicationpreview/exports/alt.csv",
@@ -316,14 +316,14 @@ function parseUkCsv(csvText, maxEntities = MAX_UK_ENTITIES) {
   return Array.from(byId.values());
 }
 
-// sanctionsguard/src/engine/matcher.ts
+// src/engine/matcher.ts
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-// sanctionsguard/src/engine/seed.ts
+// src/engine/seed.ts
 var SEED_ENTITIES = [
   {
     id: "OFAC:36052",
@@ -465,7 +465,7 @@ var SEED_ENTITIES = [
   }
 ];
 
-// sanctionsguard/src/engine/matcher.ts
+// src/engine/matcher.ts
 var ALL_LISTS = ["OFAC", "UN", "EU", "UK"];
 var STOPWORDS = /* @__PURE__ */ new Set(["THE", "OF", "AND", "CO", "LTD", "LLC", "INC", "CORP", "SA", "OU", "GMBH", "AG", "PLC"]);
 function normalizeName(input) {
@@ -900,7 +900,7 @@ var SanctionsIndex = class {
   }
 };
 
-// sanctionsguard/src/engine/threat-intel.ts
+// src/engine/threat-intel.ts
 import { createHash as createHash2 } from "node:crypto";
 import fs2 from "node:fs";
 import path2 from "node:path";
@@ -1009,7 +1009,7 @@ var ThreatIntelIndex = class {
   }
 };
 
-// sanctionsguard/src/engine/onchain.ts
+// src/engine/onchain.ts
 var DEFAULT_EVM_RPCS = {
   ETH: { urls: ["https://eth.drpc.org", "https://ethereum-rpc.publicnode.com"], symbol: "ETH" },
   BASE: { urls: ["https://mainnet.base.org", "https://base.drpc.org"], symbol: "ETH" },
@@ -1405,13 +1405,13 @@ async function assessWalletRisk(input, sanctionsIndex, threatIntelIndex, env, fe
   };
 }
 
-// sanctionsguard/src/server.ts
+// src/server.ts
 import http from "node:http";
 import fs3 from "node:fs";
 import path3 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 
-// sanctionsguard/src/storage/memory.ts
+// src/storage/memory.ts
 var MemorySanctionsStore = class {
   keys = /* @__PURE__ */ new Map();
   claims = /* @__PURE__ */ new Map();
@@ -1492,10 +1492,10 @@ var MemorySanctionsStore = class {
   }
 };
 
-// sanctionsguard/src/keys/usdc-keys.ts
+// src/keys/usdc-keys.ts
 import { createHash as createHash3, randomBytes as randomBytes2 } from "node:crypto";
 
-// sanctionsguard/src/keys/polar-keys.ts
+// src/keys/polar-keys.ts
 var POLAR_ORG_ID = "7b94deb2-f8f5-4248-a1f7-4692422053f1";
 var POLAR_CHECKOUT_URL = "https://buy.polar.sh/polar_cl_FJa66QZyMpP1QpVxGxYcrYiz4Qd4GBmGywNSV1uySi6";
 var POLAR_VALIDATE_URL = "https://api.polar.sh/v1/customer-portal/license-keys/validate";
@@ -1579,7 +1579,7 @@ async function resolvePolarApiKey(apiKey, store, fetchFn = fetch) {
   return { ok: true, keyHash, record, provisioned: true };
 }
 
-// sanctionsguard/src/keys/usdc-keys.ts
+// src/keys/usdc-keys.ts
 var BASE_USDC_CONTRACT = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
 var TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 var DEFAULT_BASE_RPC = "https://mainnet.base.org";
@@ -1732,7 +1732,7 @@ async function lookupApiKeyBalance(apiKey, store) {
   };
 }
 
-// sanctionsguard/src/x402/middleware.ts
+// src/x402/middleware.ts
 var DEFAULT_PAY_TO_BASE = "0x09E9519dC2b8492E5A272945e15d70199B8aF6B4";
 var DEFAULT_NETWORK_BASE = "eip155:8453";
 var DEFAULT_ASSET_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
@@ -2225,7 +2225,7 @@ async function enforceX402Payment(headers, requestUrl, spec, env, fetchFn = fetc
   };
 }
 
-// sanctionsguard/src/mcp/handler.ts
+// src/mcp/handler.ts
 var MCP_TOOLS = [
   {
     name: "get_sanctionsguard_info",
@@ -2508,7 +2508,7 @@ async function handleMcpJsonRpc(body, headers, origin, env, store, index, threat
                   service: "SanctionsGuard",
                   version: env.APP_VERSION || "0.2.0",
                   endpoint: origin,
-                  brandPortal: "https://digitalfuture.cloud.run",
+                  brandPortal: "https://digitalfuture.app",
                   coveredLists: ["OFAC SDN", "UN Consolidated", "EU FSF", "UK FCDO"],
                   threatIntelSources: ti.sources.map((s) => `${s.name} (${s.count})`),
                   totalEntities: status.totalEntities,
@@ -2699,14 +2699,14 @@ async function handleMcpJsonRpc(body, headers, origin, env, store, index, threat
   };
 }
 
-// sanctionsguard/src/web/landing.ts
+// src/web/landing.ts
 function buildAgentCard(origin, env) {
   return {
     name: env.APP_NAME || "SanctionsGuard",
     description: "Real-time sanctions & crypto AML screening (Level 1.5) against official US OFAC SDN, UN Security Council, EU FSF, UK FCDO, ScamSniffer phishing/drainer intel, and live public RPC pre-flight wallet checks with SHA-256 receipts. Dual-rail x402 v2 USDC + Polar.sh + Remote MCP.",
     url: origin,
     version: env.APP_VERSION || "0.2.0",
-    provider: { organization: "DigitalFuture", url: "https://digitalfuture.cloud.run" },
+    provider: { organization: "DigitalFuture", url: "https://digitalfuture.app" },
     capabilities: { streaming: false, pushNotifications: false },
     skills: [
       {
@@ -2789,7 +2789,7 @@ function buildOpenApiJson(origin, specs, env) {
       description: "Zero-dependency real-time sanctions and Level 1.5 crypto wallet AML screening against official government lists (US OFAC SDN, UN Consolidated, EU FSF, UK FCDO), ScamSniffer phishing/drainer threat intel, and live public RPC telemetry (EOA/contract/EIP-7702/Solana 1-hop). Supports x402 v2 (Base & Solana USDC), Polar.sh DF_LIVE_ prepaid keys, and Remote MCP.",
       contact: {
         name: "DigitalFuture",
-        url: "https://digitalfuture.cloud.run",
+        url: "https://digitalfuture.app",
         email: "contact@pulauberapi.workers.dev"
       }
     },
@@ -2928,7 +2928,7 @@ function renderLandingHtml(origin, env, stats) {
       <a href="/.well-known/x402.json">x402.json</a>
       <a href="/.well-known/agent.json">agent.json</a>
       <a href="/llms.txt">llms.txt</a>
-      <a href="https://digitalfuture.cloud.run">DigitalFuture Hub</a>
+      <a href="https://digitalfuture.app">DigitalFuture Hub</a>
       <a href="https://github.com/digitalfuture/sanctionsguard-x402">GitHub</a>
     </footer>
   </div>
@@ -2959,7 +2959,7 @@ function renderLandingHtml(origin, env, stats) {
 </html>`;
 }
 
-// sanctionsguard/src/server.ts
+// src/server.ts
 var __dirname = path3.dirname(fileURLToPath3(import.meta.url));
 var MAX_BODY_BYTES = 2 * 1024 * 1024;
 var REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1e3;
@@ -3359,7 +3359,7 @@ if (isMain) {
   }
 }
 
-// sanctionsguard/tests/sanctionsguard.test.ts
+// tests/sanctionsguard.test.ts
 test("1. OFAC SDN + ALT CSV parser extracts entities, aliases, and crypto wallets", () => {
   const sdn = [
     '36052,"TORNADO CASH","entity","CYBER2",-0-,-0-,-0-,-0-,-0-,-0-,-0-,"Digital Currency Address - ETH 0x8589427373D6D84E98730D7795D8f6f8731FDA16; Digital Currency Address - XBT 3E6ZCKRrsdPc35bA9re33hH3j7h46S5qW2"',
