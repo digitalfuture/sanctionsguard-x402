@@ -1764,6 +1764,181 @@ function mapNetworkForVersion(network, version) {
   }
   return network;
 }
+function normalizeObjectSchema(raw) {
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const clone = { ...src };
+  delete clone.$schema;
+  delete clone.$id;
+  if (!clone.type) clone.type = "object";
+  if (clone.type === "object" && (!clone.properties || typeof clone.properties !== "object")) {
+    clone.properties = {};
+  }
+  return clone;
+}
+function synthesizeValueFromSchema(schema, keyName = "", depth = 0) {
+  if (depth > 5 || !schema || typeof schema !== "object" || Array.isArray(schema)) {
+    return "example";
+  }
+  const s = schema;
+  if ("example" in s && s.example !== void 0) return s.example;
+  if (Array.isArray(s.examples) && s.examples.length > 0) return s.examples[0];
+  if ("default" in s && s.default !== void 0) return s.default;
+  if ("const" in s && s.const !== void 0) return s.const;
+  if (Array.isArray(s.enum) && s.enum.length > 0) return s.enum[0];
+  if (Array.isArray(s.oneOf) && s.oneOf.length > 0) {
+    return synthesizeValueFromSchema(s.oneOf[0], keyName, depth + 1);
+  }
+  if (Array.isArray(s.anyOf) && s.anyOf.length > 0) {
+    return synthesizeValueFromSchema(s.anyOf[0], keyName, depth + 1);
+  }
+  let t = s.type;
+  if (Array.isArray(t)) {
+    t = t.find((x) => x !== "null") ?? t[0];
+  }
+  if (!t) {
+    if (s.properties && typeof s.properties === "object") t = "object";
+    else if (s.items) t = "array";
+    else t = "string";
+  }
+  if (t === "null") return null;
+  if (t === "boolean") return true;
+  if (t === "integer" || t === "number") {
+    let val = 1;
+    if (typeof s.minimum === "number") val = Math.max(val, s.minimum);
+    if (typeof s.exclusiveMinimum === "number") val = Math.max(val, s.exclusiveMinimum + 1);
+    if (typeof s.maximum === "number") val = Math.min(val, s.maximum);
+    if (t === "integer") val = Math.round(val);
+    return val;
+  }
+  if (t === "array") {
+    const minItems = typeof s.minItems === "number" && s.minItems > 0 ? Math.min(s.minItems, 3) : 0;
+    if (minItems === 0) return [];
+    return Array.from(
+      { length: minItems },
+      () => synthesizeValueFromSchema(s.items, keyName, depth + 1)
+    );
+  }
+  if (t === "object") {
+    const props = s.properties && typeof s.properties === "object" && !Array.isArray(s.properties) ? s.properties : {};
+    const required = Array.isArray(s.required) ? s.required.filter((k) => typeof k === "string") : [];
+    const keys = required.length > 0 ? required : Object.keys(props).slice(0, 3);
+    const obj = {};
+    for (const k of keys) {
+      obj[k] = synthesizeValueFromSchema(props[k], k, depth + 1);
+    }
+    return obj;
+  }
+  const lk = keyName.toLowerCase();
+  let str = "example";
+  if (s.format === "uri" || s.format === "url" || lk === "url" || lk.endsWith("url") || lk.endsWith("uri")) {
+    str = "https://example.com";
+  } else if (s.format === "email" || lk.includes("email")) {
+    str = "agent@example.com";
+  } else if (s.format === "date") {
+    str = "2027-01-01";
+  } else if (s.format === "date-time") {
+    str = "2027-01-01T00:00:00Z";
+  }
+  if (typeof s.minLength === "number" && str.length < s.minLength) {
+    str = str + "x".repeat(s.minLength - str.length);
+  }
+  if (typeof s.maxLength === "number" && str.length > s.maxLength) {
+    str = str.slice(0, Math.max(0, s.maxLength));
+  }
+  return str;
+}
+function synthesizeExampleFromSchema(schema) {
+  const val = synthesizeValueFromSchema(normalizeObjectSchema(schema), "", 0);
+  return val && typeof val === "object" && !Array.isArray(val) ? val : {};
+}
+function buildBazaarExtension(spec) {
+  const inputObjSchema = normalizeObjectSchema(spec.inputSchema);
+  const exampleInput = synthesizeExampleFromSchema(inputObjSchema);
+  const outputSpec = { type: "json", example: spec.outputExample };
+  if (spec.method === "GET") {
+    return {
+      info: {
+        input: { type: "http", method: "GET", queryParams: exampleInput },
+        output: outputSpec
+      },
+      schema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: {
+          input: {
+            type: "object",
+            properties: {
+              type: { type: "string", const: "http" },
+              method: { type: "string", enum: ["GET", "HEAD", "DELETE"] },
+              queryParams: inputObjSchema
+            },
+            required: ["type", "method"],
+            additionalProperties: false
+          },
+          output: {
+            type: "object",
+            properties: { type: { type: "string" }, example: { type: "object" } },
+            required: ["type"]
+          }
+        },
+        required: ["input"]
+      }
+    };
+  }
+  return {
+    info: {
+      input: { type: "http", method: spec.method, bodyType: "json", body: exampleInput },
+      output: outputSpec
+    },
+    schema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      properties: {
+        input: {
+          type: "object",
+          properties: {
+            type: { type: "string", const: "http" },
+            method: { type: "string", enum: ["POST", "PUT", "PATCH"] },
+            bodyType: { type: "string", enum: ["json", "form-data", "text"] },
+            body: inputObjSchema
+          },
+          required: ["type", "method", "bodyType", "body"],
+          additionalProperties: false
+        },
+        output: {
+          type: "object",
+          properties: { type: { type: "string" }, example: { type: "object" } },
+          required: ["type"]
+        }
+      },
+      required: ["input"]
+    }
+  };
+}
+function buildV1OutputSchema(spec) {
+  const inputObjSchema = normalizeObjectSchema(spec.inputSchema);
+  if (spec.method === "GET") {
+    return {
+      input: {
+        type: "http",
+        method: "GET",
+        discoverable: true,
+        queryParams: inputObjSchema
+      },
+      output: spec.outputExample
+    };
+  }
+  return {
+    input: {
+      type: "http",
+      method: spec.method,
+      discoverable: true,
+      bodyType: "json",
+      bodyFields: inputObjSchema
+    },
+    output: spec.outputExample
+  };
+}
 function buildPaymentRequiredPayload(requestUrl, spec, env) {
   const network = env.X402_NETWORK || DEFAULT_NETWORK_BASE;
   const asset = env.X402_ASSET || DEFAULT_ASSET_BASE;
@@ -1820,19 +1995,13 @@ function buildPaymentRequiredPayload(requestUrl, spec, env) {
         },
         companionDecoder: {
           name: "ChainDecode \u2014 EVM & Base Calldata & Tx Risk Auditor",
-          url: "https://chaindecode.pulauberapi.workers.dev"
+          url: "https://decode.digitalfuture.app"
         },
         creatorStorefront: "https://www.agensi.io/creators/digitalfuture"
       }
     },
     extensions: {
-      bazaar: {
-        info: {
-          input: { type: "http", method: spec.method, url: requestUrl, bodyType: "json" },
-          output: { example: spec.outputExample }
-        },
-        schema: { inputSchema: spec.inputSchema }
-      }
+      bazaar: buildBazaarExtension(spec)
     }
   };
 }
@@ -1963,7 +2132,8 @@ async function enforceX402Payment(headers, requestUrl, spec, env, fetchFn = fetc
     payTo,
     maxTimeoutSeconds: 60,
     asset,
-    extra
+    extra,
+    outputSchema: buildV1OutputSchema(spec)
   } : {
     scheme: "exact",
     network: networkV2,
@@ -1973,6 +2143,14 @@ async function enforceX402Payment(headers, requestUrl, spec, env, fetchFn = fetc
     maxTimeoutSeconds: 60,
     extra
   };
+  const facilitatorPaymentPayload = clientVer === 2 ? {
+    ...decoded,
+    resource: decoded.resource && typeof decoded.resource === "object" ? decoded.resource : requiredPayload.resource,
+    extensions: {
+      ...requiredPayload.extensions,
+      ...decoded.extensions && typeof decoded.extensions === "object" ? decoded.extensions : {}
+    }
+  } : decoded;
   const facUrl = (env.X402_FACILITATOR_URL || DEFAULT_FACILITATOR).replace(/\/+$/, "");
   const facHeaders = { "Content-Type": "application/json" };
   if (env.X402_FACILITATOR_AUTH) facHeaders.Authorization = env.X402_FACILITATOR_AUTH;
@@ -1983,7 +2161,7 @@ async function enforceX402Payment(headers, requestUrl, spec, env, fetchFn = fetc
       headers: facHeaders,
       body: JSON.stringify({
         x402Version: clientVer,
-        paymentPayload: decoded,
+        paymentPayload: facilitatorPaymentPayload,
         paymentRequirements
       })
     });
@@ -2023,7 +2201,7 @@ async function enforceX402Payment(headers, requestUrl, spec, env, fetchFn = fetc
           headers: facHeaders,
           body: JSON.stringify({
             x402Version: clientVer,
-            paymentPayload: decoded,
+            paymentPayload: facilitatorPaymentPayload,
             paymentRequirements
           })
         });
